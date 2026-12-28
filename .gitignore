@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Testing / linting caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Training, logs & recordings
+runs/
+logs/
+checkpoints/
+results/
+*.mp4
+*.gif
+*.tfevents*
+
+# OS / Editor files
+.DS_Store
+._*
+.vscode/
+.idea/
+.env

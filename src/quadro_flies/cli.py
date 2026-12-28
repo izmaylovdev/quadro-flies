@@ -1,0 +1,123 @@
+"""Command-line entry point for quadro-flies."""
+
+from __future__ import annotations
+
+import argparse
+import time
+from collections.abc import Sequence
+
+import numpy as np
+from gym_pybullet_drones.utils.utils import sync
+
+from quadro_flies.envs.room_aviary import RoomAviary
+from quadro_flies.sim.demo_flight import run_demo_flight
+from quadro_flies.utils.device import select_device
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="quadro-flies",
+        description="Autonomous indoor quadrotor navigation in gym-pybullet-drones",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    demo_parser = subparsers.add_parser(
+        "demo",
+        help="Run a PID takeoff, hover, and square waypoint demo in CtrlAviary.",
+    )
+    demo_parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="Run without opening a PyBullet GUI window (DIRECT mode).",
+    )
+    demo_parser.add_argument(
+        "--duration",
+        type=float,
+        default=8.0,
+        help="Simulation duration in seconds (default: 8.0).",
+    )
+
+    check_parser = subparsers.add_parser(
+        "env-check",
+        help="Instantiate RoomAviary and run a short velocity-control rollout.",
+    )
+    check_parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="Run without opening a PyBullet GUI window (DIRECT mode).",
+    )
+    check_parser.add_argument(
+        "--steps",
+        type=int,
+        default=120,
+        help="Maximum environment steps to execute (default: 120).",
+    )
+    check_parser.add_argument(
+        "--device",
+        default="auto",
+        help="Preferred compute device: auto, cpu, cuda, or mps (default: auto).",
+    )
+
+    return parser
+
+
+def _cmd_demo(args: argparse.Namespace) -> int:
+    result = run_demo_flight(gui=not args.headless, duration_sec=args.duration)
+    x, y, z = result.final_position
+    print(
+        f"Demo finished: steps={result.steps}, "
+        f"final_pos=({x:.3f}, {y:.3f}, {z:.3f}), "
+        f"max_altitude={result.max_altitude:.3f}m"
+    )
+    return 0
+
+
+def _cmd_env_check(args: argparse.Namespace) -> int:
+    device = select_device(args.device)
+    print(f"Compute device: {device}")
+
+    gui = not args.headless
+    env = RoomAviary(gui=gui)
+    try:
+        obs, info = env.reset(seed=42)
+        print(f"Observation space: {env.observation_space.shape} ({env.observation_space.dtype})")
+        print(f"Action space:      {env.action_space.shape} ({env.action_space.dtype})")
+        print(f"Initial obs shape: {obs.shape}")
+        print(f"Obstacles spawned: {len(env.obstacle_ids)}")
+
+        action = np.array([[1.0, 0.0, 0.25, 0.6]], dtype=np.float32)
+        start_time = time.time()
+        reward = 0.0
+        steps_run = 0
+        for i in range(max(1, args.steps)):
+            obs, reward, terminated, truncated, info = env.step(action)
+            steps_run = i + 1
+            if gui:
+                sync(i, start_time, env.CTRL_TIMESTEP)
+            if terminated or truncated:
+                break
+
+        print(
+            f"Rollout finished: steps={steps_run}, reward={reward:.3f}, "
+            f"distance_to_goal={info['distance_to_goal']:.3f}m, "
+            f"collided={info['collided']}, "
+            f"out_of_bounds={info['out_of_bounds']}, "
+            f"reached_goal={info['reached_goal']}"
+        )
+    except KeyboardInterrupt:
+        pass
+    finally:
+        env.close()
+
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    if args.command == "demo":
+        return _cmd_demo(args)
+    if args.command == "env-check":
+        return _cmd_env_check(args)
+    parser.error(f"Unknown command: {args.command}")
+    return 2

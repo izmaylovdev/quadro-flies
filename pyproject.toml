@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=84.1", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quadro-flies"
+version = "0.1.0"
+description = "Autonomous indoor quadrotor navigation in gym-pybullet-drones"
+readme = "README.md"
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "gym-pybullet-drones @ git+https://github.com/utiasDSL/gym-pybullet-drones.git@d647e1b67d7504efd186896ecce9e99574dbd916",
+    "gymnasium",
+    "numpy",
+    "pybullet",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+rl = [
+    "stable-baselines3>=2.9",
+    "torch>=2.13",
+    "tensorboard>=2.16",
+]
+all = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+    "stable-baselines3>=2.9",
+    "torch>=2.13",
+    "tensorboard>=2.16",
+]
+
+[project.scripts]
+quadro-flies = "quadro_flies.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
