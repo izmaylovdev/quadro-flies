@@ -12,7 +12,7 @@ import pybullet as p
 from quadro_flies.envs.room_aviary import RoomAviary, RoomConfig
 from quadro_flies.envs.textures import generate_wall_texture
 from quadro_flies.sensors.pov_camera import CameraConfig, DronePOVCamera
-from quadro_flies.sim.pov_demo import run_pov_flow_demo
+from quadro_flies.sim.pov_demo import parse_manual_inputs, run_pov_flow_demo
 from quadro_flies.vision.optical_flow import (
     MotionDirection,
     OpticalFlowConfig,
@@ -101,7 +101,7 @@ def test_optical_flow_synthetic_all_directions() -> None:
         zoomed = cv2.warpAffine(base_full, matrix, (256, 256))
         return zoomed[y0 : y0 + h, x0 : x0 + w]
 
-    cfg = OpticalFlowConfig(min_motion_px=0.10, forward_gain=1.50, ema_alpha=1.0)
+    cfg = OpticalFlowConfig(min_motion_px=0.035, forward_gain=1.65, ema_alpha=1.0)
     base_crop = base_full[y0 : y0 + h, x0 : x0 + w]
 
     cases = [
@@ -137,18 +137,97 @@ def test_rotational_flow_identity_and_yaw_sign() -> None:
     assert float(np.mean(yaw_flow[..., 0])) > 1.0
 
 
+def test_pov_camera_gimbal_stabilizes_horizon() -> None:
+    cfg = RoomConfig(start_xyz=(-1.2, 0.0, 1.0), include_walls=True, enable_textures=True)
+    env = RoomAviary(gui=False, config=cfg)
+    try:
+        env.reset(seed=0)
+        cam = DronePOVCamera(CameraConfig(width=160, height=120, stabilize_horizon=True))
+        tilted_quat = np.array(
+            p.getQuaternionFromEuler([np.deg2rad(15.0), np.deg2rad(-15.0), np.deg2rad(30.0)]),
+            dtype=np.float64,
+        )
+        frame = cam.capture(
+            physics_client_id=env.CLIENT,
+            drone_pos=np.array([-1.2, 0.0, 1.0]),
+            drone_quat=tilted_quat,
+        )
+        roll, pitch, yaw = p.getEulerFromQuaternion(frame.camera_quat)
+        assert abs(roll) < 1e-6
+        assert abs(pitch) < 1e-6
+        assert np.isclose(np.rad2deg(yaw), 30.0, atol=1e-4)
+
+        cam.set_stabilize_horizon(False)
+        rigid_frame = cam.capture(
+            physics_client_id=env.CLIENT,
+            drone_pos=np.array([-1.2, 0.0, 1.0]),
+            drone_quat=tilted_quat,
+        )
+        assert np.allclose(rigid_frame.camera_quat, tilted_quat, atol=1e-6)
+    finally:
+        env.close()
+
+
+def test_heading_hold_has_no_yaw_vibration_at_120hz() -> None:
+    cfg = RoomConfig(start_xyz=(-1.2, 0.0, 1.0), goal_xyz=(2.2, 2.2, 2.2), episode_len_sec=10.0)
+    env = RoomAviary(gui=False, ctrl_freq=120, config=cfg)
+    try:
+        env.reset(seed=42)
+        env.set_target_yaw(0.15)
+        yaws = []
+        hover_action = np.array([[0.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+        for _ in range(180):  # 1.5 s at 120 Hz
+            env.step(hover_action)
+            yaws.append(float(np.rad2deg(env._getDroneStateVector(0)[9])))
+        tail = np.array(yaws[90:])
+        p2p_deg = float(tail.max() - tail.min())
+        assert p2p_deg < 0.1, f"Expected smooth yaw hold (<0.1 deg p2p), got {p2p_deg:.3f} deg"
+    finally:
+        env.close()
+
+
+def test_parse_manual_inputs_pybullet_and_opencv() -> None:
+    # PyBullet held arrow/WASD keys
+    left_pb = parse_manual_inputs({p.B3G_LEFT_ARROW: p.KEY_IS_DOWN}, -1)
+    assert left_pb.from_pybullet_hold
+    assert left_pb.body_dir == (0.0, 1.0, 0.0)
+
+    fwd_pb = parse_manual_inputs({ord("w"): p.KEY_IS_DOWN}, -1)
+    assert fwd_pb.from_pybullet_hold
+    assert fwd_pb.body_dir == (1.0, 0.0, 0.0)
+
+    # OpenCV X11 right arrow and uppercase ASCII
+    right_cv = parse_manual_inputs({}, 65363)
+    assert right_cv.from_cv_pulse
+    assert right_cv.body_dir == (0.0, -1.0, 0.0)
+
+    left_cv = parse_manual_inputs({}, ord("A"))
+    assert left_cv.from_cv_pulse
+    assert left_cv.body_dir == (0.0, 1.0, 0.0)
+
+    # Action triggers from both windows
+    assert parse_manual_inputs({ord("g"): p.KEY_WAS_TRIGGERED}, -1).toggle_gimbal
+    assert parse_manual_inputs({ord("r"): p.KEY_WAS_TRIGGERED}, -1).reset
+    assert parse_manual_inputs({ord("q"): p.KEY_WAS_TRIGGERED}, -1).quit
+    assert parse_manual_inputs({}, 27).quit
+    assert parse_manual_inputs({}, ord("G")).toggle_gimbal
+    assert parse_manual_inputs({}, ord("R")).reset
+
+
 def test_pov_demo_headless_accuracy(tmp_path: Path) -> None:
+    # Default gimbaled mode (stabilize_horizon=True).
     result = run_pov_flow_demo(
         gui=False,
         width=160,
         height=120,
         phase_sec=1.5,
+        stabilize_horizon=True,
         save_frames_dir=tmp_path,
     )
     assert result.total_frames > 0
     assert result.evaluated_frames > 0
-    assert result.overall_accuracy >= 0.75, (
-        f"Overall accuracy {result.overall_accuracy:.2f} < 0.75; "
+    assert result.overall_accuracy >= 0.85, (
+        f"Gimbaled accuracy {result.overall_accuracy:.2f} < 0.85; "
         f"per-phase={result.phase_accuracies}"
     )
 
@@ -158,3 +237,16 @@ def test_pov_demo_headless_accuracy(tmp_path: Path) -> None:
     assert len(metadata["frames"]) == result.total_frames
     assert (tmp_path / "frame_0000.png").is_file()
     assert (tmp_path / "overlay_0000.png").is_file()
+
+    # Rigid camera mode (stabilize_horizon=False) with IMU derotation must stay accurate.
+    rigid_result = run_pov_flow_demo(
+        gui=False,
+        width=160,
+        height=120,
+        phase_sec=1.5,
+        stabilize_horizon=False,
+    )
+    assert rigid_result.overall_accuracy >= 0.80, (
+        f"Rigid accuracy {rigid_result.overall_accuracy:.2f} < 0.80; "
+        f"per-phase={rigid_result.phase_accuracies}"
+    )

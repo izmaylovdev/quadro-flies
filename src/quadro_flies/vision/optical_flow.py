@@ -62,8 +62,8 @@ class OpticalFlowConfig:
     iterations: int = 3
     poly_n: int = 5
     poly_sigma: float = 1.2
-    min_motion_px: float = 0.10
-    forward_gain: float = 1.50
+    min_motion_px: float = 0.035
+    forward_gain: float = 1.65
     ema_alpha: float = 0.35
 
 
@@ -302,19 +302,23 @@ def render_flow_overlay(
     rgb: np.ndarray,
     estimate: FlowEstimate,
     gt_direction: MotionDirection | None = None,
-    scale: int = 3,
-    arrow_step: int = 12,
+    scale: int | None = None,
+    arrow_step: int | None = None,
     arrow_gain: float = 4.0,
+    max_arrow_px: float = 28.0,
+    display_flow: np.ndarray | None = None,
+    footer_text: str | None = None,
 ) -> np.ndarray:
     """Return an upscaled RGB image with optical-flow arrows and direction HUD."""
     h, w = rgb.shape[:2]
-    out_w = max(1, w * scale)
-    out_h = max(1, h * scale)
+    eff_scale = max(1, round(640 / w)) if scale is None else max(1, scale)
+    out_w = max(1, w * eff_scale)
+    out_h = max(1, h * eff_scale)
     canvas = cv2.resize(rgb, (out_w, out_h), interpolation=cv2.INTER_LINEAR).copy()
 
-    # Draw subsampled flow arrows in bright cyan-green.
-    step = max(4, arrow_step)
-    flow = estimate.flow_xy
+    # Draw subsampled flow arrows in bright cyan-green with capped length.
+    step = max(10, w // 12) if arrow_step is None else max(4, arrow_step)
+    flow = estimate.flow_xy if display_flow is None else display_flow
     for y in range(step // 2, h, step):
         for x in range(step // 2, w, step):
             fx = float(flow[y, x, 0])
@@ -322,11 +326,15 @@ def render_flow_overlay(
             mag = float(np.hypot(fx, fy))
             if mag < 0.08:
                 continue
-            start = (int(x * scale), int(y * scale))
-            end = (
-                int(round((x + fx * arrow_gain) * scale)),
-                int(round((y + fy * arrow_gain) * scale)),
-            )
+            dx_px = fx * arrow_gain * eff_scale
+            dy_px = fy * arrow_gain * eff_scale
+            len_px = float(np.hypot(dx_px, dy_px))
+            if len_px > max_arrow_px:
+                clamp = max_arrow_px / len_px
+                dx_px *= clamp
+                dy_px *= clamp
+            start = (int(x * eff_scale), int(y * eff_scale))
+            end = (int(round(start[0] + dx_px)), int(round(start[1] + dy_px)))
             cv2.arrowedLine(
                 canvas,
                 start,
@@ -337,7 +345,7 @@ def render_flow_overlay(
             )
 
     # Top HUD bar (canvas is RGB).
-    bar_h = 46
+    bar_h = 48
     overlay = canvas.copy()
     cv2.rectangle(overlay, (0, 0), (out_w, bar_h), (18, 22, 30), thickness=-1)
     cv2.addWeighted(overlay, 0.78, canvas, 0.22, 0.0, dst=canvas)
@@ -348,9 +356,9 @@ def render_flow_overlay(
     cv2.putText(
         canvas,
         pred_text,
-        (10, 18),
+        (10, 19),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.52,
+        0.54,
         status_color,
         1,
         cv2.LINE_AA,
@@ -360,7 +368,7 @@ def render_flow_overlay(
         cv2.putText(
             canvas,
             f"GT: {gt_direction.value}",
-            (10, 38),
+            (10, 40),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.48,
             (225, 232, 240),
@@ -373,12 +381,34 @@ def render_flow_overlay(
     cv2.putText(
         canvas,
         score_text,
-        (max(140, out_w - 235), 28),
+        (max(160, out_w - 250), 29),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.42,
+        0.44,
         (200, 220, 255),
         1,
         cv2.LINE_AA,
     )
+
+    if footer_text:
+        footer_h = 28
+        footer_overlay = canvas.copy()
+        cv2.rectangle(
+            footer_overlay,
+            (0, out_h - footer_h),
+            (out_w, out_h),
+            (18, 22, 30),
+            thickness=-1,
+        )
+        cv2.addWeighted(footer_overlay, 0.78, canvas, 0.22, 0.0, dst=canvas)
+        cv2.putText(
+            canvas,
+            footer_text,
+            (10, out_h - 9),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.42,
+            (215, 225, 238),
+            1,
+            cv2.LINE_AA,
+        )
 
     return canvas

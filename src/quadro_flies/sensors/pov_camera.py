@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import pybullet as p
@@ -19,6 +19,7 @@ class CameraConfig:
     far_m: float = 10.0
     offset_body: tuple[float, float, float] = (0.06, 0.0, 0.02)
     pitch_deg: float = 0.0
+    stabilize_horizon: bool = False
 
 
 @dataclass(frozen=True)
@@ -82,6 +83,10 @@ class DronePOVCamera:
         """Return a copy of the 3x3 pinhole intrinsics matrix ``K``."""
         return self._intrinsics.copy()
 
+    def set_stabilize_horizon(self, enabled: bool) -> None:
+        """Toggle 2-axis horizon stabilization (yaw-only gimbal) on or off."""
+        self.config = replace(self.config, stabilize_horizon=bool(enabled))
+
     def capture(
         self,
         physics_client_id: int,
@@ -94,7 +99,19 @@ class DronePOVCamera:
         pos = np.asarray(drone_pos, dtype=np.float64)
         quat = np.asarray(drone_quat, dtype=np.float64)
 
-        rot_drone = np.array(p.getMatrixFromQuaternion(quat), dtype=np.float64).reshape(3, 3)
+        if self.config.stabilize_horizon:
+            _, _, yaw = p.getEulerFromQuaternion(quat)
+            effective_quat = np.array(
+                p.getQuaternionFromEuler([0.0, 0.0, yaw]),
+                dtype=np.float64,
+            )
+        else:
+            effective_quat = quat
+
+        rot_drone = np.array(
+            p.getMatrixFromQuaternion(effective_quat),
+            dtype=np.float64,
+        ).reshape(3, 3)
         eye_world = pos + rot_drone @ self._offset_body
         fwd_world = rot_drone @ self._cam_fwd_body
         up_world = rot_drone @ self._cam_up_body
@@ -134,6 +151,6 @@ class DronePOVCamera:
             depth_m=depth_m,
             timestamp_sec=float(timestamp_sec),
             camera_pos=eye_world.copy(),
-            camera_quat=quat.copy(),
+            camera_quat=effective_quat.copy(),
             intrinsics=self._intrinsics.copy(),
         )

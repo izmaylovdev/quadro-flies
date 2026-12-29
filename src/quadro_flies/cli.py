@@ -11,7 +11,7 @@ from gym_pybullet_drones.utils.utils import sync
 
 from quadro_flies.envs.room_aviary import RoomAviary
 from quadro_flies.sim.demo_flight import run_demo_flight
-from quadro_flies.sim.pov_demo import run_pov_flow_demo
+from quadro_flies.sim.pov_demo import run_pov_flow_demo, run_pov_manual_flight
 from quadro_flies.utils.device import select_device
 
 
@@ -71,20 +71,46 @@ def _build_parser() -> argparse.ArgumentParser:
     pov_parser.add_argument(
         "--width",
         type=int,
-        default=160,
-        help="Onboard POV camera width in pixels (default: 160).",
+        default=240,
+        help="Onboard POV camera width in pixels (default: 240).",
     )
     pov_parser.add_argument(
         "--height",
         type=int,
-        default=120,
-        help="Onboard POV camera height in pixels (default: 120).",
+        default=180,
+        help="Onboard POV camera height in pixels (default: 180).",
     )
     pov_parser.add_argument(
         "--phase-sec",
         type=float,
-        default=1.5,
-        help="Duration in seconds for each calibration flight phase (default: 1.5).",
+        default=2.0,
+        help="Duration in seconds for each calibration flight phase (default: 2.0).",
+    )
+    pov_parser.add_argument(
+        "--speed",
+        type=float,
+        default=0.50,
+        help="Cruise velocity scale in (0, 1] for smooth viewing (default: 0.50).",
+    )
+    pov_parser.add_argument(
+        "--rigid-camera",
+        action="store_true",
+        help="Disable 2-axis horizon gimbal stabilization to view raw FPV tilt.",
+    )
+    pov_parser.add_argument(
+        "--loop",
+        action="store_true",
+        help="Continuously replay the calibration sequence until you press Q/Esc.",
+    )
+    pov_parser.add_argument(
+        "--no-wait",
+        action="store_true",
+        help="Close GUI windows automatically when the scripted sequence finishes.",
+    )
+    pov_parser.add_argument(
+        "--manual",
+        action="store_true",
+        help="Fly interactively with keyboard controls (WASD, U/J, Space, G, R, Q).",
     )
     pov_parser.add_argument(
         "--save-frames",
@@ -152,14 +178,31 @@ def _cmd_env_check(args: argparse.Namespace) -> int:
 
 
 def _cmd_pov_demo(args: argparse.Namespace) -> int:
-    result = run_pov_flow_demo(
-        gui=not args.headless,
-        width=args.width,
-        height=args.height,
-        phase_sec=args.phase_sec,
-        use_imu_derotation=not args.no_imu_derotation,
-        save_frames_dir=args.save_frames,
-    )
+    if args.manual:
+        if args.headless:
+            print("Error: --manual requires GUI windows (remove --headless).")
+            return 2
+        result = run_pov_manual_flight(
+            width=args.width,
+            height=args.height,
+            speed_scale=args.speed,
+            stabilize_horizon=not args.rigid_camera,
+            use_imu_derotation=not args.no_imu_derotation,
+            save_frames_dir=args.save_frames,
+        )
+    else:
+        result = run_pov_flow_demo(
+            gui=not args.headless,
+            width=args.width,
+            height=args.height,
+            phase_sec=args.phase_sec,
+            speed_scale=args.speed,
+            stabilize_horizon=not args.rigid_camera,
+            use_imu_derotation=not args.no_imu_derotation,
+            wait_on_finish=not args.no_wait,
+            loop=args.loop,
+            save_frames_dir=args.save_frames,
+        )
     print(
         f"POV flow demo finished: frames={result.total_frames}, "
         f"evaluated={result.evaluated_frames}, "

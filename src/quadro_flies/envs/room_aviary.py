@@ -37,6 +37,7 @@ class RoomConfig:
     include_walls: bool = True
     wall_thickness: float = 0.08
     enable_textures: bool = True
+    hold_yaw: bool = True
     obstacles: tuple[ObstacleBox, ...] = (
         ObstacleBox(position=(-0.3, 0.35, 1.0), half_extents=(0.15, 0.15, 1.0)),
         ObstacleBox(position=(0.5, -0.35, 1.0), half_extents=(0.15, 0.15, 1.0)),
@@ -62,6 +63,7 @@ class RoomAviary(BaseRLAviary):
         self.wall_ids: list[int] = []
         self.goal_marker_id: int | None = None
         self._goal_xyz = np.array(self.config.goal_xyz, dtype=np.float64)
+        self._target_yaw: float = 0.0
 
         # Generate textures BEFORE super().__init__(), which triggers _addObstacles().
         self._tex_dir: tempfile.TemporaryDirectory[str] | None = None
@@ -81,6 +83,44 @@ class RoomAviary(BaseRLAviary):
             obs=obs,
             act=act,
         )
+
+    def set_target_yaw(self, yaw_rad: float) -> None:
+        """Set the desired heading (radians) used by ``ActionType.VEL`` heading hold."""
+        self._target_yaw = float(yaw_rad)
+
+    def reset(
+        self,
+        seed: int | None = None,
+        options: dict | None = None,
+    ) -> tuple[np.ndarray, dict[str, float | bool]]:
+        self._target_yaw = 0.0
+        obs, info = super().reset(seed=seed, options=options)
+        self._target_yaw = float(self.INIT_RPYS[0, 2])
+        return obs, info
+
+    def _preprocessAction(self, action: np.ndarray) -> np.ndarray:
+        """Hold ``self._target_yaw`` during velocity control instead of drifting."""
+        if self.ACT_TYPE != ActionType.VEL or not self.config.hold_yaw:
+            return super()._preprocessAction(action)
+        self.action_buffer.append(np.array(action))
+        rpm = np.zeros((self.NUM_DRONES, 4))
+        for k in range(action.shape[0]):
+            target = action[k, :]
+            state = self._getDroneStateVector(k)
+            norm = float(np.linalg.norm(target[0:3]))
+            v_unit_vector = (target[0:3] / norm) if norm != 0.0 else np.zeros(3)
+            temp, _, _ = self.ctrl[k].computeControl(
+                control_timestep=self.CTRL_TIMESTEP,
+                cur_pos=state[0:3],
+                cur_quat=state[3:7],
+                cur_vel=state[10:13],
+                cur_ang_vel=state[13:16],
+                target_pos=state[0:3],
+                target_rpy=np.array([0.0, 0.0, self._target_yaw]),
+                target_vel=self.SPEED_LIMIT * np.abs(target[3]) * v_unit_vector,
+            )
+            rpm[k, :] = temp
+        return rpm
 
     def _addObstacles(self) -> None:
         """Spawn static obstacles, perimeter walls, textures, and goal marker."""
