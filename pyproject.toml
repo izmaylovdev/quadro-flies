@@ -12,6 +12,7 @@ dependencies = [
     "gym-pybullet-drones @ git+https://github.com/utiasDSL/gym-pybullet-drones.git@d647e1b67d7504efd186896ecce9e99574dbd916",
     "gymnasium",
     "numpy",
+    "opencv-python>=4.9",
     "pybullet",
 ]
 
