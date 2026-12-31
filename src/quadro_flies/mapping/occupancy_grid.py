@@ -109,20 +109,32 @@ class OccupancyGrid:
         """Return True if ``(ix, iy)`` lies inside the grid."""
         return 0 <= ix < self.nx and 0 <= iy < self.ny
 
-    def update(self, frame: CameraFrame, pitch_deg: float = 0.0) -> None:
-        """Fuse one RGB-D :class:`CameraFrame` into the 2D occupancy grid."""
+    def update(
+        self,
+        frame: CameraFrame,
+        pitch_deg: float = 0.0,
+        camera_pos: np.ndarray | None = None,
+        camera_quat: np.ndarray | None = None,
+    ) -> None:
+        """Fuse one RGB-D :class:`CameraFrame` into the 2D occupancy grid.
+
+        When ``camera_pos`` / ``camera_quat`` are supplied (e.g. from onboard
+        visual odometry / SLAM), they override ``frame``'s simulator pose.
+        """
         cfg = self.config
+        eff_pos = frame.camera_pos if camera_pos is None else camera_pos
+        eff_quat = frame.camera_quat if camera_quat is None else camera_quat
         pts_world, depths, _, _ = backproject_depth_to_world(
             depth_m=frame.depth_m,
             intrinsics=frame.intrinsics,
-            camera_pos=frame.camera_pos,
-            camera_quat=frame.camera_quat,
+            camera_pos=eff_pos,
+            camera_quat=eff_quat,
             pitch_deg=pitch_deg,
             row_stride=cfg.row_stride,
             col_stride=cfg.col_stride,
         )
-        cam_x = float(frame.camera_pos[0])
-        cam_y = float(frame.camera_pos[1])
+        cam_x = float(eff_pos[0])
+        cam_y = float(eff_pos[1])
         gx0, gy0 = self.world_to_cell(cam_x, cam_y)
         z_min, z_max = cfg.z_band_m
         lo_min = float(cfg.log_odds_min)
@@ -177,6 +189,11 @@ class OccupancyGrid:
                 self.log_odds[ey, ex] = max(lo_min, min(lo_max, val))
 
         # Gently mark the drone's immediate footprint as free so planning starts cleanly.
+        self._clear_footprint(gx0, gy0)
+
+    def _clear_footprint(self, gx0: int, gy0: int) -> None:
+        cfg = self.config
+        lo_min = float(cfg.log_odds_min)
         clear_r_cells = max(1, int(math.ceil(cfg.drone_clear_radius_m / self.resolution)))
         r_sq = clear_r_cells * clear_r_cells
         for dy in range(-clear_r_cells, clear_r_cells + 1):
@@ -189,6 +206,75 @@ class OccupancyGrid:
                     continue
                 if self.log_odds[iy, ix] < 0.5:
                     self.log_odds[iy, ix] = max(lo_min, min(float(self.log_odds[iy, ix]), -0.8))
+
+    def update_from_scan(
+        self,
+        drone_x: float,
+        drone_y: float,
+        drone_yaw: float,
+        endpoints_body_xy: np.ndarray,
+        is_hit: np.ndarray,
+        camera_offset_xy: tuple[float, float] = (0.06, 0.0),
+        weight: float = 1.0,
+    ) -> None:
+        """Raycast a compact local 2D scan into the grid at the given SE(2) pose."""
+        pts = np.asarray(endpoints_body_xy, dtype=np.float64).reshape(-1, 2)
+        hits = np.asarray(is_hit, dtype=bool).reshape(-1)
+        if pts.shape[0] == 0:
+            return
+        cfg = self.config
+        lo_min = float(cfg.log_odds_min)
+        lo_max = float(cfg.log_odds_max)
+        hit_inc = float(cfg.hit_log_odds) * float(weight)
+        miss_inc = float(cfg.miss_log_odds) * float(weight)
+
+        cos_y = math.cos(drone_yaw)
+        sin_y = math.sin(drone_yaw)
+        ox, oy = camera_offset_xy
+        cam_x = float(drone_x) + cos_y * ox - sin_y * oy
+        cam_y = float(drone_y) + sin_y * ox + cos_y * oy
+        gx0, gy0 = self.world_to_cell(cam_x, cam_y)
+
+        for idx in range(pts.shape[0]):
+            bx = float(pts[idx, 0])
+            by = float(pts[idx, 1])
+            wx = float(drone_x) + cos_y * bx - sin_y * by
+            wy = float(drone_y) + sin_y * bx + cos_y * by
+            gx1, gy1 = self.world_to_cell(wx, wy)
+            cells = _bresenham(gx0, gy0, gx1, gy1)
+            if not cells:
+                continue
+            for cx, cy in cells[:-1]:
+                if 0 <= cx < self.nx and 0 <= cy < self.ny:
+                    val = float(self.log_odds[cy, cx]) + miss_inc
+                    self.log_odds[cy, cx] = max(lo_min, min(lo_max, val))
+            ex, ey = cells[-1]
+            if 0 <= ex < self.nx and 0 <= ey < self.ny:
+                delta = hit_inc if bool(hits[idx]) else miss_inc
+                val = float(self.log_odds[ey, ex]) + delta
+                self.log_odds[ey, ex] = max(lo_min, min(lo_max, val))
+
+        self._clear_footprint(gx0, gy0)
+
+    def rebuild_from_keyframes(
+        self,
+        keyframes: Sequence[object],
+        weight: float = 2.0,
+        camera_offset_xy: tuple[float, float] = (0.06, 0.0),
+    ) -> None:
+        """Reset and replay all SLAM keyframes at their pose-graph-optimized poses."""
+        self.reset()
+        for kf in keyframes:
+            pose = kf.pose  # type: ignore[attr-defined]
+            self.update_from_scan(
+                drone_x=float(pose.x),
+                drone_y=float(pose.y),
+                drone_yaw=float(pose.yaw),
+                endpoints_body_xy=kf.scan_body_xy,  # type: ignore[attr-defined]
+                is_hit=kf.scan_is_hit,  # type: ignore[attr-defined]
+                camera_offset_xy=camera_offset_xy,
+                weight=weight,
+            )
 
     def probabilities(self) -> np.ndarray:
         """Return per-cell occupancy probability ``p in (0, 1)``."""
@@ -436,6 +522,9 @@ class OccupancyGrid:
         robot_radius_m: float = 0.28,
         fov_deg: float = 70.0,
         size_px: int = 480,
+        gt_trail_world: Sequence[tuple[float, float]] = (),
+        gt_drone_pos: np.ndarray | None = None,
+        loop_closure_segments: Sequence[tuple[tuple[float, float], tuple[float, float]]] = (),
     ) -> np.ndarray:
         """Render a top-down RGB visualization of the occupancy grid (+Y up)."""
         cls = self.classification()
@@ -465,13 +554,30 @@ class OccupancyGrid:
             p1 = self._world_to_canvas(x_max, gy, size_px)
             cv2.line(canvas, p0, p1, (105, 112, 122), 1)
 
-        # Trajectory trail (blue).
+        # Loop-closure links (magenta).
+        for (x0, y0), (x1, y1) in loop_closure_segments:
+            p0 = self._world_to_canvas(x0, y0, size_px)
+            p1 = self._world_to_canvas(x1, y1, size_px)
+            cv2.line(canvas, p0, p1, (210, 50, 210), 2, cv2.LINE_AA)
+            cv2.circle(canvas, p0, 3, (210, 50, 210), -1, cv2.LINE_AA)
+            cv2.circle(canvas, p1, 3, (210, 50, 210), -1, cv2.LINE_AA)
+
+        # Ground-truth trail (blue) when running SLAM/VO comparison mode.
+        if len(gt_trail_world) >= 2:
+            pts_gt = np.array(
+                [self._world_to_canvas(x, y, size_px) for x, y in gt_trail_world],
+                dtype=np.int32,
+            )
+            cv2.polylines(canvas, [pts_gt], False, (45, 115, 230), 2, cv2.LINE_AA)
+
+        # Trajectory trail: orange in dual GT-vs-SLAM mode, blue in standalone GT mode.
         if len(trail_world) >= 2:
+            trail_color = (235, 115, 25) if len(gt_trail_world) >= 2 else (45, 115, 230)
             pts = np.array(
                 [self._world_to_canvas(x, y, size_px) for x, y in trail_world],
                 dtype=np.int32,
             )
-            cv2.polylines(canvas, [pts], False, (45, 115, 230), 2, cv2.LINE_AA)
+            cv2.polylines(canvas, [pts], False, trail_color, 2, cv2.LINE_AA)
 
         # Active A* planned path (green).
         if len(planned_path) >= 2:
@@ -519,6 +625,11 @@ class OccupancyGrid:
             cv2.circle(canvas, dp, 6, (250, 200, 30), -1, cv2.LINE_AA)
             cv2.circle(canvas, dp, 6, (30, 30, 30), 1, cv2.LINE_AA)
 
+        # Optional ground-truth drone marker (blue ring) for visual drift inspection.
+        if gt_drone_pos is not None:
+            gp = self._world_to_canvas(float(gt_drone_pos[0]), float(gt_drone_pos[1]), size_px)
+            cv2.circle(canvas, gp, 7, (45, 115, 230), 2, cv2.LINE_AA)
+
         return canvas
 
     def save(
@@ -548,6 +659,83 @@ class OccupancyGrid:
             resolution_m=np.array([self.resolution], dtype=np.float64),
         )
         return png_path, npz_path
+
+
+def extract_horizontal_scan(
+    depth_m: np.ndarray,
+    intrinsics: np.ndarray,
+    drone_z: float,
+    camera_offset_body: tuple[float, float, float] = (0.06, 0.0, 0.02),
+    pitch_deg: float = 0.0,
+    config: OccupancyGridConfig | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Extract compact 2D ray endpoints in the drone's horizontal body frame.
+
+    Storing ``(endpoints_body_xy, is_hit)`` per keyframe (~60 rays, < 1 KB) lets
+    :meth:`OccupancyGrid.rebuild_from_keyframes` redraw the entire map in a few
+    milliseconds whenever a loop closure optimizes keyframe poses.
+    """
+    cfg = config or OccupancyGridConfig()
+    h, w = depth_m.shape[:2]
+    vs = np.arange(0, h, max(1, int(cfg.row_stride)), dtype=np.int32)
+    us = np.arange(0, w, max(1, int(cfg.col_stride)), dtype=np.int32)
+    sampled_depth = np.asarray(depth_m[np.ix_(vs, us)], dtype=np.float64)
+
+    k = np.asarray(intrinsics, dtype=np.float64)
+    fx = float(k[0, 0])
+    fy = float(k[1, 1])
+    cx = float(k[0, 2])
+    cy = float(k[1, 2])
+
+    uu, vv = np.meshgrid(us.astype(np.float64) + 0.5, vs.astype(np.float64) + 0.5)
+    x_c = (uu - cx) * sampled_depth / fx
+    y_c = (vv - cy) * sampled_depth / fy
+    z_c = sampled_depth
+    pts_cam = np.stack([x_c, y_c, z_c], axis=-1)
+
+    pitch_rad = float(np.deg2rad(pitch_deg))
+    right_b = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+    down_b = np.array([math.sin(pitch_rad), 0.0, -math.cos(pitch_rad)], dtype=np.float64)
+    fwd_b = np.array([math.cos(pitch_rad), 0.0, math.sin(pitch_rad)], dtype=np.float64)
+    r_bc = np.column_stack([right_b, down_b, fwd_b])
+    offset_b = np.array(camera_offset_body, dtype=np.float64)
+    pts_body = pts_cam @ r_bc.T + offset_b
+
+    cam_x = float(offset_b[0])
+    cam_y = float(offset_b[1])
+    z_min, z_max = cfg.z_band_m
+    endpoints: list[tuple[float, float]] = []
+    hits: list[bool] = []
+
+    num_cols = pts_body.shape[1]
+    for j in range(num_cols):
+        col_pts = pts_body[:, j, :]
+        col_d = sampled_depth[:, j]
+        col_z_world = col_pts[:, 2] + float(drone_z)
+        in_band = (col_z_world >= z_min) & (col_z_world <= z_max) & (col_d >= cfg.min_range_m)
+        if not np.any(in_band):
+            continue
+        hit_mask = in_band & (col_d < cfg.max_range_m)
+        if np.any(hit_mask):
+            hit_indices = np.flatnonzero(hit_mask)
+            best_idx = int(hit_indices[int(np.argmin(col_d[hit_indices]))])
+            endpoints.append((float(col_pts[best_idx, 0]), float(col_pts[best_idx, 1])))
+            hits.append(True)
+        else:
+            clear_indices = np.flatnonzero(in_band)
+            mid_idx = int(clear_indices[len(clear_indices) // 2])
+            dx = float(col_pts[mid_idx, 0]) - cam_x
+            dy = float(col_pts[mid_idx, 1]) - cam_y
+            horiz_norm = math.hypot(dx, dy)
+            if horiz_norm < 1e-6:
+                continue
+            scale = cfg.max_range_m / horiz_norm
+            endpoints.append((cam_x + dx * scale, cam_y + dy * scale))
+            hits.append(False)
+
+    if not endpoints:
+        return np.zeros((0, 2), dtype=np.float32), np.zeros((0,), dtype=bool)
+    return np.array(endpoints, dtype=np.float32), np.array(hits, dtype=bool)
 
 
 def yaw_from_quaternion(quat: np.ndarray) -> float:
