@@ -134,18 +134,20 @@ def render_slam_drift_plot(
     title: str = "GPS-Denied SLAM vs Simulator Ground Truth (Top-Down XY)",
 ) -> np.ndarray:
     """Render a headless top-down RGB plot comparing GT and SLAM/VO trajectories."""
-    canvas = np.full((size_px, size_px, 3), (244, 246, 249), dtype=np.uint8)
     x_min, x_max = x_bounds
     y_min, y_max = y_bounds
     span_x = max(1e-6, x_max - x_min)
     span_y = max(1e-6, y_max - y_min)
+    plot_h = int(size_px)
+    plot_w = max(int(size_px), int(round(plot_h * span_x / span_y)))
+    canvas = np.full((plot_h, plot_w, 3), (244, 246, 249), dtype=np.uint8)
 
     def to_px(wx: float, wy: float) -> tuple[int, int]:
-        px = int(round((wx - x_min) / span_x * (size_px - 1)))
-        py = int(round((y_max - wy) / span_y * (size_px - 1)))
+        px = int(round((wx - x_min) / span_x * (plot_w - 1)))
+        py = int(round((y_max - wy) / span_y * (plot_h - 1)))
         return (
-            int(np.clip(px, 0, size_px - 1)),
-            int(np.clip(py, 0, size_px - 1)),
+            int(np.clip(px, 0, plot_w - 1)),
+            int(np.clip(py, 0, plot_h - 1)),
         )
 
     # 1 m metric grid.
@@ -154,10 +156,11 @@ def render_slam_drift_plot(
     for gy in range(math.floor(y_min), math.ceil(y_max) + 1):
         cv2.line(canvas, to_px(x_min, float(gy)), to_px(x_max, float(gy)), (218, 224, 232), 1)
 
-    # Nominal room walls.
-    rx0, rx1 = max(x_min, -2.5), min(x_max, 2.5)
-    ry0, ry1 = max(y_min, -2.5), min(y_max, 2.5)
-    cv2.rectangle(canvas, to_px(rx0, ry1), to_px(rx1, ry0), (140, 148, 160), 2)
+    # Nominal room walls derived from bounds.
+    rx0, rx1 = x_min + 0.2, x_max - 0.2
+    ry0, ry1 = y_min + 0.2, y_max - 0.2
+    if rx1 > rx0 and ry1 > ry0:
+        cv2.rectangle(canvas, to_px(rx0, ry1), to_px(rx1, ry0), (140, 148, 160), 2)
 
     # Loop-closure links (magenta).
     for (x0, y0), (x1, y1) in loop_segments:
@@ -187,7 +190,7 @@ def render_slam_drift_plot(
         end_est = to_px(float(est[-1, 0]), float(est[-1, 1]))
         cv2.circle(canvas, end_est, 5, (232, 102, 28), -1, cv2.LINE_AA)
 
-    header = np.full((56, size_px, 3), (28, 32, 38), dtype=np.uint8)
+    header = np.full((56, plot_w, 3), (28, 32, 38), dtype=np.uint8)
     cv2.putText(
         header,
         title,
@@ -215,7 +218,7 @@ def render_slam_drift_plot(
         cv2.LINE_AA,
     )
 
-    footer = np.full((34, size_px, 3), (28, 32, 38), dtype=np.uint8)
+    footer = np.full((34, plot_w, 3), (28, 32, 38), dtype=np.uint8)
     cv2.circle(footer, (22, 17), 5, (36, 108, 214), -1)
     cv2.putText(
         footer,

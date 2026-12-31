@@ -94,6 +94,19 @@ def _sample_clean_depths(
     return depths, valid
 
 
+def _zero_indexed_intrinsics(intrinsics: np.ndarray) -> np.ndarray:
+    """Return a copy of ``K`` shifted by ``-0.5`` px for 0-indexed OpenCV pixels.
+
+    PyBullet places pixel ``(u, v)``'s optical ray at ``(u + 0.5, v + 0.5)``,
+    whereas OpenCV's ``goodFeaturesToTrack`` / ``calcOpticalFlowPyrLK`` /
+    ``solvePnPRansac`` operate in 0-indexed coordinates.
+    """
+    k0 = np.asarray(intrinsics, dtype=np.float64).copy()
+    k0[0, 2] -= 0.5
+    k0[1, 2] -= 0.5
+    return k0
+
+
 def backproject_pixels_cam(
     pts_uv: np.ndarray,
     depths: np.ndarray,
@@ -130,6 +143,8 @@ class VOConfig:
     min_pnp_inliers: int = 12
     min_inlier_ratio: float = 0.28
     max_step_translation_m: float = 0.30
+    rgbd_inlier_dist_m: float = 0.05
+    pnp_max_yaw_diff_deg: float = 8.0
     ref_min_tracks: int = 45
     ref_max_translation_m: float = 0.25
     ref_max_rotation_deg: float = 18.0
@@ -168,6 +183,8 @@ class RGBDVisualOdometry:
         self._ref_cam_pos = np.zeros(3, dtype=np.float64)
         self._ref_r_wc = np.eye(3, dtype=np.float64)
         self._ref_pts3d = np.zeros((0, 3), dtype=np.float64)
+        self._ref_pts2d = np.zeros((0, 2), dtype=np.float32)
+        self._ref_gray: np.ndarray | None = None
         self._prev_pts = np.zeros((0, 2), dtype=np.float32)
         self._prev_gray: np.ndarray | None = None
 
@@ -182,6 +199,8 @@ class RGBDVisualOdometry:
         self._ref_cam_pos = np.zeros(3, dtype=np.float64)
         self._ref_r_wc = np.eye(3, dtype=np.float64)
         self._ref_pts3d = np.zeros((0, 3), dtype=np.float64)
+        self._ref_pts2d = np.zeros((0, 2), dtype=np.float32)
+        self._ref_gray = None
         self._prev_pts = np.zeros((0, 2), dtype=np.float32)
         self._prev_gray = None
 
@@ -252,6 +271,7 @@ class RGBDVisualOdometry:
         )
         if corners is None or len(corners) == 0:
             self._ref_pts3d = np.zeros((0, 3), dtype=np.float64)
+            self._ref_pts2d = np.zeros((0, 2), dtype=np.float32)
             self._prev_pts = np.zeros((0, 2), dtype=np.float32)
         else:
             pts_uv = corners.reshape(-1, 2).astype(np.float32)
@@ -266,15 +286,18 @@ class RGBDVisualOdometry:
             depths_valid = depths[valid]
             if len(pts_uv_valid) > 0:
                 self._ref_pts3d = backproject_pixels_cam(pts_uv_valid, depths_valid, intrinsics)
-                self._prev_pts = pts_uv_valid
+                self._ref_pts2d = pts_uv_valid.copy()
+                self._prev_pts = pts_uv_valid.copy()
             else:
                 self._ref_pts3d = np.zeros((0, 3), dtype=np.float64)
+                self._ref_pts2d = np.zeros((0, 2), dtype=np.float32)
                 self._prev_pts = np.zeros((0, 2), dtype=np.float32)
 
         self._ref_drone_pos = self._drone_pos.copy()
         self._ref_drone_yaw = self._drone_yaw
         self._ref_cam_pos = cam_pos.copy()
         self._ref_r_wc = r_wc.copy()
+        self._ref_gray = gray
         self._prev_gray = gray
 
     def update(
@@ -293,14 +316,14 @@ class RGBDVisualOdometry:
         gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
         offset_b = np.array(cfg.camera_offset_body, dtype=np.float64)
         r_bc = _body_to_camera_rotation(pitch_deg=pitch_deg)
-        k = np.asarray(intrinsics, dtype=np.float64)
+        k0 = _zero_indexed_intrinsics(intrinsics)
 
-        if not self._initialized or self._prev_gray is None:
+        if not self._initialized or self._ref_gray is None or self._prev_gray is None:
             self._drone_pos[2] = float(baro_z)
             r_wb = _euler_to_rot_matrix(roll_rad, pitch_rad, self._drone_yaw)
             cam_pos = self._drone_pos + r_wb @ offset_b
             cam_quat = _euler_to_quat_xyzw(roll_rad, pitch_rad, self._drone_yaw)
-            self._seed_reference_keyframe(gray, depth_m, k, r_wb @ r_bc, cam_pos)
+            self._seed_reference_keyframe(gray, depth_m, k0, r_wb @ r_bc, cam_pos)
             self._initialized = True
             return VOEstimate(
                 drone_pos=self._drone_pos.copy(),
@@ -321,20 +344,36 @@ class RGBDVisualOdometry:
         }
 
         surviving_ref3d = np.zeros((0, 3), dtype=np.float64)
+        surviving_ref2d = np.zeros((0, 2), dtype=np.float32)
         surviving_curr_pts = np.zeros((0, 2), dtype=np.float32)
 
-        if len(self._prev_pts) > 0:
-            p0 = self._prev_pts.reshape(-1, 1, 2).astype(np.float32)
-            p1, st_fwd, _ = cv2.calcOpticalFlowPyrLK(self._prev_gray, gray, p0, None, **lk_params)
+        if len(self._ref_pts2d) > 0:
+            # Track directly from ref_gray -> gray (warm-started by _prev_pts)
+            # to eliminate cumulative sub-pixel quantization drift on low-res renders.
+            p_ref = self._ref_pts2d.reshape(-1, 1, 2).astype(np.float32)
+            p_init = self._prev_pts.reshape(-1, 1, 2).astype(np.float32).copy()
+            p1, st_fwd, _ = cv2.calcOpticalFlowPyrLK(
+                self._ref_gray,
+                gray,
+                p_ref,
+                p_init,
+                flags=cv2.OPTFLOW_USE_INITIAL_FLOW,
+                **lk_params,
+            )
             if p1 is not None and st_fwd is not None:
                 p0_back, st_bwd, _ = cv2.calcOpticalFlowPyrLK(
-                    gray, self._prev_gray, p1, None, **lk_params
+                    gray,
+                    self._ref_gray,
+                    p1,
+                    p_ref.copy(),
+                    flags=cv2.OPTFLOW_USE_INITIAL_FLOW,
+                    **lk_params,
                 )
                 if p0_back is not None and st_bwd is not None:
-                    p0_xy = p0.reshape(-1, 2)
+                    p_ref_xy = p_ref.reshape(-1, 2)
                     p1_xy = p1.reshape(-1, 2)
                     p0b_xy = p0_back.reshape(-1, 2)
-                    fb_err = np.linalg.norm(p0_xy - p0b_xy, axis=1)
+                    fb_err = np.linalg.norm(p_ref_xy - p0b_xy, axis=1)
                     in_bounds = (
                         (p1_xy[:, 0] >= 1.0)
                         & (p1_xy[:, 0] < w - 1.0)
@@ -348,18 +387,68 @@ class RGBDVisualOdometry:
                         & (fb_err <= cfg.fb_max_error_px)
                     )
                     surviving_ref3d = self._ref_pts3d[keep]
+                    surviving_ref2d = self._ref_pts2d[keep]
                     surviving_curr_pts = p1_xy[keep].astype(np.float32)
 
         num_tracked = int(len(surviving_curr_pts))
         num_inliers = 0
         used_fallback = False
 
-        pnp_accepted = False
+        yaw_imu = wrap_angle(self._drone_yaw + float(imu_delta_yaw))
+        r_wb_imu = _euler_to_rot_matrix(roll_rad, pitch_rad, yaw_imu)
+        r_wc_imu = r_wb_imu @ r_bc
+        r_cr_imu = r_wc_imu.T @ self._ref_r_wc
+
+        accepted = False
+        # Primary: direct 3D-to-3D RGB-D translation consensus using IMU rotation.
         if num_tracked >= max(6, cfg.min_pnp_inliers):
+            d_curr, v_curr = _sample_clean_depths(
+                depth_m=depth_m,
+                pts_uv=surviving_curr_pts,
+                min_depth_m=cfg.min_depth_m,
+                max_depth_m=cfg.max_depth_m,
+                max_jump_m=cfg.max_depth_jump_m,
+            )
+            if int(np.sum(v_curr)) >= cfg.min_pnp_inliers:
+                p_curr3d = backproject_pixels_cam(
+                    surviving_curr_pts[v_curr],
+                    d_curr[v_curr],
+                    k0,
+                )
+                p_ref3d_rot = surviving_ref3d[v_curr] @ r_cr_imu.T
+                t_votes = p_curr3d - p_ref3d_rot
+                t_med = np.median(t_votes, axis=0)
+                residuals = np.linalg.norm(t_votes - t_med, axis=1)
+                inl_mask = residuals < cfg.rgbd_inlier_dist_m
+                cand_inliers = int(np.sum(inl_mask))
+                if cand_inliers >= cfg.min_pnp_inliers:
+                    t_cr = np.mean(t_votes[inl_mask], axis=0)
+                    c_w_curr = self._ref_cam_pos - r_wc_imu @ t_cr
+                    drone_pos_est = c_w_curr - r_wb_imu @ offset_b
+                    step_xy = drone_pos_est[:2] - self._drone_pos[:2]
+                    if (
+                        np.all(np.isfinite(drone_pos_est))
+                        and float(np.linalg.norm(step_xy)) <= cfg.max_step_translation_m
+                    ):
+                        est_z = (
+                            (1.0 - cfg.baro_z_weight) * float(drone_pos_est[2])
+                            + cfg.baro_z_weight * float(baro_z)
+                        )
+                        self._vel_xy = 0.5 * step_xy + 0.5 * self._vel_xy
+                        self._drone_pos = np.array(
+                            [float(drone_pos_est[0]), float(drone_pos_est[1]), est_z],
+                            dtype=np.float64,
+                        )
+                        self._drone_yaw = yaw_imu
+                        num_inliers = cand_inliers
+                        accepted = True
+
+        # Secondary fallback: 2D-to-3D PnP-RANSAC (gated against IMU yaw).
+        if not accepted and num_tracked >= max(6, cfg.min_pnp_inliers):
             ok, rvec, tvec, inliers = cv2.solvePnPRansac(
                 objectPoints=surviving_ref3d.astype(np.float64),
                 imagePoints=surviving_curr_pts.astype(np.float64),
-                cameraMatrix=k,
+                cameraMatrix=k0,
                 distCoeffs=None,
                 iterationsCount=120,
                 reprojectionError=cfg.pnp_reproj_error_px,
@@ -376,7 +465,7 @@ class RGBDVisualOdometry:
                             rvec, tvec = cv2.solvePnPRefineLM(
                                 objectPoints=surviving_ref3d[inl_idx].astype(np.float64),
                                 imagePoints=surviving_curr_pts[inl_idx].astype(np.float64),
-                                cameraMatrix=k,
+                                cameraMatrix=k0,
                                 distCoeffs=None,
                                 rvec=rvec,
                                 tvec=tvec,
@@ -386,20 +475,20 @@ class RGBDVisualOdometry:
 
                     r_cr, _ = cv2.Rodrigues(rvec)
                     t_cr = np.asarray(tvec, dtype=np.float64).reshape(3)
-                    # P_curr = R_cr @ P_ref + t_cr => R_wc_curr = R_wc_ref @ R_cr^T
                     r_wc_curr = self._ref_r_wc @ r_cr.T
                     c_w_curr = self._ref_cam_pos - r_wc_curr @ t_cr
                     r_wb_curr = r_wc_curr @ r_bc.T
                     drone_pos_pnp = c_w_curr - r_wb_curr @ offset_b
                     yaw_pnp = math.atan2(float(r_wb_curr[1, 0]), float(r_wb_curr[0, 0]))
+                    yaw_diff_deg = math.degrees(abs(wrap_angle(yaw_imu - yaw_pnp)))
 
                     step_xy = drone_pos_pnp[:2] - self._drone_pos[:2]
                     if (
                         np.all(np.isfinite(drone_pos_pnp))
                         and math.isfinite(yaw_pnp)
+                        and yaw_diff_deg <= cfg.pnp_max_yaw_diff_deg
                         and float(np.linalg.norm(step_xy)) <= cfg.max_step_translation_m
                     ):
-                        yaw_imu = wrap_angle(self._drone_yaw + float(imu_delta_yaw))
                         est_yaw = wrap_angle(
                             yaw_pnp + cfg.imu_yaw_weight * wrap_angle(yaw_imu - yaw_pnp)
                         )
@@ -413,11 +502,11 @@ class RGBDVisualOdometry:
                             dtype=np.float64,
                         )
                         self._drone_yaw = est_yaw
-                        pnp_accepted = True
+                        accepted = True
 
-        if not pnp_accepted:
+        if not accepted:
             used_fallback = True
-            self._drone_yaw = wrap_angle(self._drone_yaw + float(imu_delta_yaw))
+            self._drone_yaw = yaw_imu
             self._vel_xy *= 0.6
             self._drone_pos[:2] += self._vel_xy
             self._drone_pos[2] = float(baro_z)
@@ -440,9 +529,10 @@ class RGBDVisualOdometry:
         )
 
         if should_promote:
-            self._seed_reference_keyframe(gray, depth_m, k, r_wc, cam_pos)
+            self._seed_reference_keyframe(gray, depth_m, k0, r_wc, cam_pos)
         else:
             self._ref_pts3d = surviving_ref3d
+            self._ref_pts2d = surviving_ref2d
             self._prev_pts = surviving_curr_pts
             self._prev_gray = gray
 

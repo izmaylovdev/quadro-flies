@@ -39,6 +39,8 @@ class RoomConfig:
     wall_thickness: float = 0.08
     enable_textures: bool = True
     hold_yaw: bool = True
+    show_home_pad: bool = False
+    home_pad_radius: float = 0.30
     obstacles: tuple[ObstacleBox, ...] = (
         ObstacleBox(position=(-0.3, 0.35, 1.0), half_extents=(0.15, 0.15, 1.0)),
         ObstacleBox(position=(0.5, -0.35, 1.0), half_extents=(0.15, 0.15, 1.0)),
@@ -62,6 +64,7 @@ class RoomAviary(BaseRLAviary):
         self.config = config or RoomConfig()
         self.obstacle_ids: list[int] = []
         self.wall_ids: list[int] = []
+        self.home_pad_ids: list[int] = []
         self.goal_marker_id: int | None = None
         self._goal_xyz = np.array(self.config.goal_xyz, dtype=np.float64)
         self._target_yaw: float = 0.0
@@ -130,6 +133,7 @@ class RoomAviary(BaseRLAviary):
         """Spawn static obstacles, perimeter walls, textures, and goal marker."""
         self.obstacle_ids = []
         self.wall_ids = []
+        self.home_pad_ids = []
 
         # Reload texture IDs on every reset because BaseAviary.reset() calls
         # p.resetSimulation(), which invalidates previously loaded texture IDs.
@@ -188,6 +192,41 @@ class RoomAviary(BaseRLAviary):
 
         if self.config.include_walls:
             self._spawn_walls(wall_tex_ids=wall_tex_ids)
+
+        if self.config.show_home_pad:
+            sx = float(self.config.start_xyz[0])
+            sy = float(self.config.start_xyz[1])
+            outer_r = float(self.config.home_pad_radius)
+            inner_r = max(0.08, outer_r * 0.40)
+            outer_vis = p.createVisualShape(
+                p.GEOM_CYLINDER,
+                radius=outer_r,
+                length=0.012,
+                rgbaColor=(0.15, 0.72, 0.92, 0.85),
+                physicsClientId=self.CLIENT,
+            )
+            outer_id = p.createMultiBody(
+                baseMass=0.0,
+                baseCollisionShapeIndex=-1,
+                baseVisualShapeIndex=outer_vis,
+                basePosition=(sx, sy, 0.006),
+                physicsClientId=self.CLIENT,
+            )
+            inner_vis = p.createVisualShape(
+                p.GEOM_CYLINDER,
+                radius=inner_r,
+                length=0.016,
+                rgbaColor=(0.95, 0.95, 0.95, 0.95),
+                physicsClientId=self.CLIENT,
+            )
+            inner_id = p.createMultiBody(
+                baseMass=0.0,
+                baseCollisionShapeIndex=-1,
+                baseVisualShapeIndex=inner_vis,
+                basePosition=(sx, sy, 0.008),
+                physicsClientId=self.CLIENT,
+            )
+            self.home_pad_ids.extend([outer_id, inner_id])
 
         goal_visual_id = p.createVisualShape(
             p.GEOM_SPHERE,

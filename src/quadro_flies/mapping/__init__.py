@@ -35,6 +35,7 @@ from quadro_flies.mapping.occupancy_grid import (
     FrontierCluster,
     OccupancyGrid,
     OccupancyGridConfig,
+    extract_elevation_points,
     extract_horizontal_scan,
     yaw_from_quaternion,
 )
@@ -100,6 +101,7 @@ __all__ = [
     "camera_to_world_rotation",
     "compute_slam_drift_metrics",
     "evaluate_poses_against_gt",
+    "extract_elevation_points",
     "extract_horizontal_scan",
     "load_colmap_cameras_txt",
     "load_colmap_images_txt",
