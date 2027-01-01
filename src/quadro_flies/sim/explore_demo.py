@@ -34,6 +34,11 @@ from quadro_flies.mapping.slam_metrics import (
     render_slam_drift_plot,
 )
 from quadro_flies.mapping.visual_odometry import VOConfig
+from quadro_flies.mapping.voxel_grid import (
+    FrontierCluster3D,
+    VoxelGrid,
+    VoxelGridConfig,
+)
 from quadro_flies.sensors.pov_camera import CameraConfig, DronePOVCamera
 from quadro_flies.sim.pov_demo import (
     INNER_PID_FREQ,
@@ -75,6 +80,10 @@ class ExploreResult:
     home_error_m: float | None = None
     max_flight_z_m: float = 0.0
     low_obstacle_cells: int = 0
+    voxel_occupied_count: int = 0
+    min_flight_z_m: float = 0.0
+    voxel_ply_path: Path | None = None
+    voxel_iso_png_path: Path | None = None
 
 
 def make_room_config(layout: str, episode_len_sec: float) -> RoomConfig:
@@ -148,8 +157,39 @@ def make_room_config(layout: str, episode_len_sec: float) -> RoomConfig:
                 ObstacleBox(position=(2.40, 1.45, 0.42), half_extents=(0.45, 0.35, 0.42)),
             ),
         )
+    if layout == "multilevel":
+        return RoomConfig(
+            x_bounds=(-3.0, 3.0),
+            y_bounds=(-2.5, 2.5),
+            z_bounds=(0.0, 2.5),
+            start_xyz=(-2.0, -1.0, 1.0),
+            goal_xyz=(2.4, 1.6, 1.5),
+            terminate_on_goal=False,
+            episode_len_sec=episode_len_sec,
+            include_walls=True,
+            enable_textures=True,
+            show_home_pad=True,
+            obstacles=(
+                # Partition wall along x = 0.0: solid pillars flanking two 3D portals.
+                ObstacleBox(position=(0.0, -2.125, 1.25), half_extents=(0.10, 0.375, 1.25)),
+                ObstacleBox(position=(0.0, 0.0, 1.25), half_extents=(0.10, 0.45, 1.25)),
+                ObstacleBox(position=(0.0, 2.125, 1.25), half_extents=(0.10, 0.375, 1.25)),
+                # South Archway (y in [-1.75, -0.45], open z in [0.0, 1.10]): overhead lintel.
+                ObstacleBox(position=(0.0, -1.10, 1.80), half_extents=(0.10, 0.65, 0.70)),
+                # North Elevated Window (y in [+0.45, +1.75], open z in [1.05, 2.05]): sill+lintel.
+                ObstacleBox(position=(0.0, 1.10, 0.525), half_extents=(0.10, 0.65, 0.525)),
+                ObstacleBox(position=(0.0, 1.10, 2.275), half_extents=(0.10, 0.65, 0.225)),
+                # West low coffee table (0.65 m).
+                ObstacleBox(position=(-1.60, 1.05, 0.325), half_extents=(0.40, 0.35, 0.325)),
+                # East floating overhang shelf (z in [1.15, 1.35]) open above and below.
+                ObstacleBox(position=(2.55, 0.0, 1.25), half_extents=(0.45, 0.60, 0.10)),
+                # East low workbench (0.60 m).
+                ObstacleBox(position=(1.50, -1.25, 0.30), half_extents=(0.40, 0.35, 0.30)),
+            ),
+        )
     raise ValueError(
-        f"Unknown layout {layout!r}; expected 'default', 'cluttered', 'furniture', or 'apartment'."
+        f"Unknown layout {layout!r}; expected 'default', 'cluttered', "
+        "'furniture', 'apartment', or 'multilevel'."
     )
 
 
@@ -180,8 +220,11 @@ def render_explore_dashboard(
     loop_closure_segments: Sequence[tuple[tuple[float, float], tuple[float, float]]] = (),
     home_pos: tuple[float, float] | None = None,
     altitude_m: float | None = None,
+    voxel_grid: VoxelGrid | None = None,
+    frontiers_3d: Sequence[FrontierCluster3D] = (),
+    planned_path_3d: Sequence[tuple[float, float, float]] = (),
 ) -> np.ndarray:
-    """Compose a side-by-side RGB dashboard: POV + Optical Flow | 2D/2.5D SLAM Map."""
+    """Compose a side-by-side RGB dashboard: POV + Optical Flow | 2D/2.5D/3D SLAM Map."""
     left_raw = render_flow_overlay(
         pov_rgb,
         estimate,
@@ -192,20 +235,36 @@ def render_explore_dashboard(
     left_w = max(1, int(round(lw * (panel_height / float(lh)))))
     left = cv2.resize(left_raw, (left_w, panel_height), interpolation=cv2.INTER_LINEAR)
 
-    right = grid.render_map(
-        drone_pos=drone_pos,
-        drone_yaw=drone_yaw,
-        trail_world=trail_world,
-        frontiers=frontiers,
-        planned_path=planned_path,
-        robot_radius_m=robot_radius_m,
-        fov_deg=fov_deg,
-        size_px=panel_height,
-        gt_trail_world=gt_trail_world,
-        gt_drone_pos=gt_drone_pos,
-        loop_closure_segments=loop_closure_segments,
-        home_pos=home_pos,
-    )
+    if voxel_grid is not None:
+        right = voxel_grid.render_slice_map(
+            drone_pos=drone_pos,
+            drone_yaw=drone_yaw,
+            trail_world=trail_world,
+            frontiers_3d=frontiers_3d,
+            planned_path_3d=planned_path_3d,
+            robot_radius_xy_m=robot_radius_m,
+            fov_deg=fov_deg,
+            size_px=panel_height,
+            gt_trail_world=gt_trail_world,
+            gt_drone_pos=gt_drone_pos,
+            loop_closure_segments=loop_closure_segments,
+            home_pos=home_pos,
+        )
+    else:
+        right = grid.render_map(
+            drone_pos=drone_pos,
+            drone_yaw=drone_yaw,
+            trail_world=trail_world,
+            frontiers=frontiers,
+            planned_path=planned_path,
+            robot_radius_m=robot_radius_m,
+            fov_deg=fov_deg,
+            size_px=panel_height,
+            gt_trail_world=gt_trail_world,
+            gt_drone_pos=gt_drone_pos,
+            loop_closure_segments=loop_closure_segments,
+            home_pos=home_pos,
+        )
 
     body = np.hstack([left, right])
     total_w = body.shape[1]
@@ -270,12 +329,16 @@ def run_explore_demo(
     slam_config: SlamConfig | None = None,
     enable_25d: bool = True,
     enable_rth: bool = True,
+    enable_3d: bool | None = None,
+    voxel_resolution_m: float = 0.10,
+    save_voxel_ply: str | Path | None = None,
 ) -> ExploreResult:
     """Run autonomous frontier-based SLAM mapping with optional COLMAP export."""
     if pose_source not in ("slam", "vo", "gt"):
         raise ValueError(
             f"Unknown pose_source {pose_source!r}; expected 'slam', 'vo', or 'gt'."
         )
+    use_3d = (layout == "multilevel") if enable_3d is None else bool(enable_3d)
     speed_scale = float(np.clip(speed_scale, 0.1, 1.0))
     episode_len_sec = 3600.0 if (gui and wait_on_finish) else max(60.0, duration_sec + 15.0)
     room_cfg = make_room_config(layout=layout, episode_len_sec=episode_len_sec)
@@ -295,12 +358,28 @@ def run_explore_demo(
     )
     grid = OccupancyGrid(config=grid_cfg)
 
+    voxel_cfg: VoxelGridConfig | None = None
+    voxel_grid: VoxelGrid | None = None
+    if use_3d:
+        voxel_cfg = VoxelGridConfig(
+            x_bounds=(room_cfg.x_bounds[0] - 0.2, room_cfg.x_bounds[1] + 0.2),
+            y_bounds=(room_cfg.y_bounds[0] - 0.2, room_cfg.y_bounds[1] + 0.2),
+            z_bounds=room_cfg.z_bounds,
+            resolution_m=float(voxel_resolution_m),
+            robot_radius_xy_m=0.26,
+            robot_radius_z_m=0.30,
+        )
+        voxel_grid = VoxelGrid(config=voxel_cfg)
+
     explorer_cfg = ExplorerConfig(
         cruise_z_m=1.0,
         cruise_speed_scale=speed_scale,
+        robot_radius_m=(0.26 if use_3d else 0.28),
+        robot_radius_z_m=0.30,
         room_x_bounds=room_cfg.x_bounds,
         room_y_bounds=room_cfg.y_bounds,
         enable_return_to_home=enable_rth,
+        target_coverage=(0.90 if use_3d else 0.97),
     )
     explorer = VacuumExplorer(config=explorer_cfg)
 
@@ -312,6 +391,8 @@ def run_explore_demo(
                 enable_loop_closure=(pose_source == "slam"),
                 vo_config=eff_vo_cfg,
                 grid_config=grid_cfg,
+                capture_3d_scan=use_3d,
+                voxel_config=voxel_cfg,
             )
         else:
             eff_slam_cfg = SlamConfig(
@@ -332,6 +413,8 @@ def run_explore_demo(
                 loop_cooldown_kfs=slam_config.loop_cooldown_kfs,
                 vo_config=eff_vo_cfg,
                 grid_config=grid_cfg,
+                capture_3d_scan=use_3d,
+                voxel_config=voxel_cfg,
             )
         slam = VisualSlamSystem(config=eff_slam_cfg)
 
@@ -356,19 +439,39 @@ def run_explore_demo(
     last_yaw = 0.0
     last_gt_pos = np.array(room_cfg.start_xyz, dtype=np.float64)
     trail: list[tuple[float, float]] = []
+    trail_3d: list[tuple[float, float, float]] = []
     gt_trail: list[tuple[float, float]] = []
     est_history: list[tuple[float, float, float]] = []
     gt_history: list[tuple[float, float, float]] = []
     map_png_path: Path | None = None
     map_npz_path: Path | None = None
     trajectory_png_path: Path | None = None
+    voxel_ply_path: Path | None = None
+    voxel_iso_png_path: Path | None = None
     colmap_dir: Path | None = None
     imu_drift_rad_s = math.radians(float(imu_yaw_drift_deg_s))
     cam_offset_xy = (float(cam_cfg.offset_body[0]), float(cam_cfg.offset_body[1]))
     home_xy = (float(room_cfg.start_xyz[0]), float(room_cfg.start_xyz[1]))
     max_flight_z = float(room_cfg.start_xyz[2])
+    min_flight_z = float(room_cfg.start_xyz[2])
 
     def _save_map_snapshot(prefix: str | Path) -> tuple[Path, Path]:
+        if voxel_grid is not None:
+            nonlocal voxel_ply_path, voxel_iso_png_path
+            png_p, iso_p, ply_p, npz_p = voxel_grid.save(
+                prefix,
+                drone_pos=last_pos,
+                drone_yaw=last_yaw,
+                trail_world=trail,
+                trail_world_3d=trail_3d,
+                home_pos=home_xy,
+                room_x_bounds=room_cfg.x_bounds,
+                room_y_bounds=room_cfg.y_bounds,
+                ply_path_override=save_voxel_ply,
+            )
+            voxel_ply_path = ply_p
+            voxel_iso_png_path = iso_p
+            return png_p, npz_p
         if slam is not None:
             pref = Path(prefix)
             pref.parent.mkdir(parents=True, exist_ok=True)
@@ -405,6 +508,8 @@ def run_explore_demo(
         env.reset(seed=42)
         detector.reset()
         grid.reset()
+        if voxel_grid is not None:
+            voxel_grid.reset()
         state = env._getDroneStateVector(0)
         init_gt_yaw = yaw_from_quaternion(state[3:7])
         init_gt_pos = state[0:3].copy()
@@ -434,6 +539,8 @@ def run_explore_demo(
         manual_yaw_rate = 1.5
         active_path: Sequence[tuple[float, float]] = ()
         frontiers: Sequence[FrontierCluster] = ()
+        active_path_3d: Sequence[tuple[float, float, float]] = ()
+        frontiers_3d: Sequence[FrontierCluster3D] = ()
         ahead_depth = 0.0
         in_collision_prev = False
         quit_requested = False
@@ -458,6 +565,7 @@ def run_explore_demo(
             gt_yaw = yaw_from_quaternion(gt_quat)
             last_gt_pos = gt_pos.copy()
             max_flight_z = max(max_flight_z, float(gt_pos[2]))
+            min_flight_z = min(min_flight_z, float(gt_pos[2]))
 
             frame = camera.capture(
                 physics_client_id=env.CLIENT,
@@ -492,7 +600,16 @@ def run_explore_demo(
                         slam.keyframes,
                         camera_offset_xy=cam_offset_xy,
                     )
+                    if voxel_grid is not None:
+                        voxel_grid.rebuild_from_keyframes(
+                            slam.keyframes,
+                            camera_offset_body=cam_cfg.offset_body,
+                        )
                     trail = slam.keyframe_trail_xy()
+                    trail_3d = [
+                        (float(kf.pose.x), float(kf.pose.y), float(kf.z_m))
+                        for kf in slam.keyframes
+                    ]
                     explorer.notify_map_updated()
                 else:
                     grid.update(
@@ -501,6 +618,13 @@ def run_explore_demo(
                         camera_pos=slam_res.camera_pos,
                         camera_quat=slam_res.camera_quat,
                     )
+                    if voxel_grid is not None:
+                        voxel_grid.update(
+                            frame,
+                            pitch_deg=camera.config.pitch_deg,
+                            camera_pos=slam_res.camera_pos,
+                            camera_quat=slam_res.camera_quat,
+                        )
                 est_history.append((float(est_pos[0]), float(est_pos[1]), float(est_yaw)))
                 gt_history.append((float(gt_pos[0]), float(gt_pos[1]), float(gt_yaw)))
                 if not gt_trail or math.hypot(
@@ -512,6 +636,8 @@ def run_explore_demo(
                 drone_yaw = est_yaw
             else:
                 grid.update(frame, pitch_deg=camera.config.pitch_deg)
+                if voxel_grid is not None:
+                    voxel_grid.update(frame, pitch_deg=camera.config.pitch_deg)
                 drone_pos = gt_pos
                 drone_yaw = gt_yaw
 
@@ -535,6 +661,12 @@ def run_explore_demo(
                 float(drone_pos[1]) - trail[-1][1],
             ) >= 0.08:
                 trail.append((float(drone_pos[0]), float(drone_pos[1])))
+            if not trail_3d or math.sqrt(
+                (float(drone_pos[0]) - trail_3d[-1][0]) ** 2
+                + (float(drone_pos[1]) - trail_3d[-1][1]) ** 2
+                + (float(drone_pos[2]) - trail_3d[-1][2]) ** 2
+            ) >= 0.08:
+                trail_3d.append((float(drone_pos[0]), float(drone_pos[1]), float(drone_pos[2])))
 
             if manual_mode:
                 cos_y = math.cos(gt_yaw)
@@ -560,10 +692,16 @@ def run_explore_demo(
                         [[unit[0], unit[1], unit[2], min(1.0, mag)]],
                         dtype=np.float32,
                     )
-                last_coverage = grid.coverage_ratio(room_cfg.x_bounds, room_cfg.y_bounds)
+                last_coverage = (
+                    voxel_grid.coverage_ratio_3d(room_cfg.x_bounds, room_cfg.y_bounds)
+                    if voxel_grid is not None
+                    else grid.coverage_ratio(room_cfg.x_bounds, room_cfg.y_bounds)
+                )
                 ahead_depth = float(np.percentile(frame.depth_m, 5))
                 active_path = ()
                 frontiers = ()
+                active_path_3d = ()
+                frontiers_3d = ()
                 last_state = ExplorerState.PLAN_FRONTIER
                 mode_label = "MANUAL"
                 cmd_label = _format_cmd_label(active_body)
@@ -581,6 +719,7 @@ def run_explore_demo(
                     drone_yaw=drone_yaw,
                     grid=grid,
                     dt=vision_dt,
+                    voxel_grid=voxel_grid,
                 )
                 if slam is not None:
                     # Rotate explorer command from estimated frame into physical frame.
@@ -596,6 +735,8 @@ def run_explore_demo(
                     env.set_target_yaw(cmd.target_yaw)
                 active_path = cmd.active_path
                 frontiers = cmd.frontiers
+                active_path_3d = cmd.active_path_3d
+                frontiers_3d = cmd.frontiers_3d
                 ahead_depth = cmd.min_depth_ahead_m
                 last_coverage = cmd.coverage_ratio
                 last_state = cmd.state
@@ -646,6 +787,9 @@ def run_explore_demo(
                     loop_closure_segments=slam.loop_closure_segments() if slam is not None else (),
                     home_pos=home_xy,
                     altitude_m=float(gt_pos[2]),
+                    voxel_grid=voxel_grid,
+                    frontiers_3d=frontiers_3d,
+                    planned_path_3d=active_path_3d,
                 )
                 cv2.imshow(
                     EXPLORE_WINDOW_NAME,
@@ -707,7 +851,10 @@ def run_explore_demo(
                     env.reset(seed=42)
                     detector.reset()
                     grid.reset()
+                    if voxel_grid is not None:
+                        voxel_grid.reset()
                     trail.clear()
+                    trail_3d.clear()
                     gt_trail.clear()
                     est_history.clear()
                     gt_history.clear()
@@ -815,11 +962,15 @@ def run_explore_demo(
         keyframes_exported = summary.num_keyframes
         colmap_dir = summary.output_dir
 
+    if save_voxel_ply is not None and voxel_grid is not None and voxel_ply_path is None:
+        voxel_ply_path = voxel_grid.export_ply(save_voxel_ply)
+
     home_error_m = math.hypot(
         float(last_gt_pos[0]) - float(home_xy[0]),
         float(last_gt_pos[1]) - float(home_xy[1]),
     )
     low_obstacle_cells = int(np.sum(grid.low_obstacles_mask()))
+    voxel_occupied_count = voxel_grid.occupied_voxel_count() if voxel_grid is not None else 0
 
     return ExploreResult(
         total_frames=total_frames,
@@ -840,4 +991,8 @@ def run_explore_demo(
         home_error_m=home_error_m,
         max_flight_z_m=max_flight_z,
         low_obstacle_cells=low_obstacle_cells,
+        voxel_occupied_count=voxel_occupied_count,
+        min_flight_z_m=min_flight_z,
+        voxel_ply_path=voxel_ply_path,
+        voxel_iso_png_path=voxel_iso_png_path,
     )

@@ -9,6 +9,7 @@ from enum import Enum
 import numpy as np
 
 from quadro_flies.mapping.occupancy_grid import FrontierCluster, OccupancyGrid
+from quadro_flies.mapping.voxel_grid import FrontierCluster3D, VoxelGrid
 from quadro_flies.sensors.pov_camera import CameraFrame
 
 
@@ -51,7 +52,10 @@ class ExplorerConfig:
     dock_hold_sec: float = 0.40
     dock_timeout_sec: float = 5.0
     vertical_clearance_m: float = 0.35
+    min_flight_z_m: float = 0.35
     max_flight_z_m: float = 1.85
+    z_waypoint_tol_m: float = 0.20
+    robot_radius_z_m: float = 0.20
     climb_gate_m: float = 0.12
     altitude_dilation_m: float = 0.42
     altitude_lookahead_m: float = 0.45
@@ -68,6 +72,8 @@ class ExplorerCommand:
     frontiers: tuple[FrontierCluster, ...]
     min_depth_ahead_m: float
     coverage_ratio: float
+    active_path_3d: tuple[tuple[float, float, float], ...] = ()
+    frontiers_3d: tuple[FrontierCluster3D, ...] = ()
 
 
 def _wrap_angle(angle_rad: float) -> float:
@@ -126,6 +132,10 @@ class VacuumExplorer:
         self._active_path: list[tuple[float, float]] = []
         self._active_goal: tuple[float, float] | None = None
         self._frontiers: list[FrontierCluster] = []
+        self._active_path_3d: list[tuple[float, float, float]] = []
+        self._active_goal_3d: tuple[float, float, float] | None = None
+        self._frontiers_3d: list[FrontierCluster3D] = []
+        self._blacklist_3d: list[tuple[float, float, float, float]] = []
         self._last_plan_time = -999.0
         self._progress_anchor: np.ndarray | None = None
         self._progress_time = 0.0
@@ -157,6 +167,10 @@ class VacuumExplorer:
         self._active_path = []
         self._active_goal = None
         self._frontiers = []
+        self._active_path_3d = []
+        self._active_goal_3d = None
+        self._frontiers_3d = []
+        self._blacklist_3d = []
         self._last_plan_time = -999.0
         self._progress_anchor = None
         self._progress_time = 0.0
@@ -177,6 +191,13 @@ class VacuumExplorer:
         self._active_path = []
         self._active_goal = self._home_xy
         self._frontiers = []
+        self._active_path_3d = []
+        self._active_goal_3d = (
+            None
+            if self._home_xy is None
+            else (self._home_xy[0], self._home_xy[1], float(self.config.cruise_z_m))
+        )
+        self._frontiers_3d = []
         self.state = ExplorerState.RETURN_HOME
 
     def notify_map_updated(self) -> None:
@@ -189,9 +210,11 @@ class VacuumExplorer:
         vy: float,
         cur_z: float,
         target_z: float | None = None,
+        is_3d: bool = False,
     ) -> np.ndarray:
         tz = self._target_z if target_z is None else float(target_z)
-        vz = float(np.clip(1.8 * (tz - cur_z), -0.35, 0.45))
+        vz_min = -0.42 if is_3d else -0.35
+        vz = float(np.clip(1.8 * (tz - cur_z), vz_min, 0.45))
         vec = np.array([vx, vy, vz], dtype=np.float64)
         mag = float(np.linalg.norm(vec))
         if mag < 1e-4:
@@ -365,6 +388,159 @@ class VacuumExplorer:
 
         return False
 
+    def _is_blacklisted_3d(self, pt: tuple[float, float, float]) -> bool:
+        self._blacklist_3d = [b for b in self._blacklist_3d if b[3] > self._time_sec]
+        r = self.config.blacklist_radius_m
+        for bx, by, bz, _ in self._blacklist_3d:
+            if math.sqrt((pt[0] - bx) ** 2 + (pt[1] - by) ** 2 + (pt[2] - bz) ** 2) <= r:
+                return True
+        return False
+
+    def _blacklist_goal_3d(self, pt: tuple[float, float, float] | None) -> None:
+        if pt is None:
+            return
+        self._blacklist_3d.append(
+            (pt[0], pt[1], pt[2], self._time_sec + self.config.blacklist_ttl_sec)
+        )
+
+    def _plan_next_frontier_3d(
+        self,
+        pos_xyz: tuple[float, float, float],
+        voxel_grid: VoxelGrid,
+        coverage: float,
+    ) -> bool:
+        cfg = self.config
+        self._frontiers_3d = voxel_grid.find_frontiers_3d(
+            robot_radius_xy_m=cfg.robot_radius_m,
+            robot_radius_z_m=cfg.robot_radius_z_m,
+            min_cluster_voxels=6,
+            room_x_bounds=cfg.room_x_bounds,
+            room_y_bounds=cfg.room_y_bounds,
+        )
+        self._last_plan_time = self._time_sec
+        if coverage >= cfg.target_coverage:
+            self._frontiers_3d = []
+            return False
+
+        def _try_candidates(ignore_blacklist: bool) -> bool:
+            candidates: list[tuple[float, FrontierCluster3D]] = []
+            for cluster in self._frontiers_3d:
+                if not ignore_blacklist and self._is_blacklisted_3d(cluster.target_world):
+                    continue
+                tx, ty, tz = cluster.target_world
+                dist_3d = math.sqrt(
+                    (tx - pos_xyz[0]) ** 2 + (ty - pos_xyz[1]) ** 2 + (tz - pos_xyz[2]) ** 2
+                )
+                score = float(cluster.size_voxels) / (dist_3d + 0.6)
+                candidates.append((score, cluster))
+            candidates.sort(key=lambda item: item[0], reverse=True)
+
+            for _, cluster in candidates[:12]:
+                path = voxel_grid.plan_path_astar_3d(
+                    start_world=pos_xyz,
+                    goal_world=cluster.target_world,
+                    robot_radius_xy_m=cfg.robot_radius_m,
+                    robot_radius_z_m=cfg.robot_radius_z_m,
+                )
+                if path and len(path) >= 1:
+                    if (
+                        len(path) > 1
+                        and math.hypot(path[0][0] - pos_xyz[0], path[0][1] - pos_xyz[1])
+                        < cfg.waypoint_tol_m
+                        and abs(path[0][2] - pos_xyz[2]) < cfg.z_waypoint_tol_m
+                    ):
+                        path = path[1:]
+                    self._active_path_3d = path
+                    self._active_goal_3d = cluster.target_world
+                    self._progress_anchor = np.array(pos_xyz, dtype=np.float64)
+                    self._progress_time = self._time_sec
+                    self._replan_retries = 0
+                    return True
+            return False
+
+        if _try_candidates(ignore_blacklist=False):
+            return True
+
+        large = [c for c in self._frontiers_3d if c.size_voxels >= 12]
+        if large and self._blacklist_3d and self._replan_retries < 1:
+            self._replan_retries += 1
+            self._blacklist_3d.clear()
+            if _try_candidates(ignore_blacklist=True):
+                return True
+        return False
+
+    def _plan_path_to_home_3d(
+        self,
+        pos_xyz: tuple[float, float, float],
+        voxel_grid: VoxelGrid,
+    ) -> bool:
+        if self._home_xy is None:
+            return False
+        cfg = self.config
+        hx, hy = self._home_xy
+        home_goal = (hx, hy, float(cfg.cruise_z_m))
+        self._last_plan_time = self._time_sec
+
+        def _accept_path(path: list[tuple[float, float, float]] | None) -> bool:
+            if not path:
+                return False
+            if (
+                len(path) > 1
+                and math.hypot(path[0][0] - pos_xyz[0], path[0][1] - pos_xyz[1])
+                < cfg.waypoint_tol_m
+                and abs(path[0][2] - pos_xyz[2]) < cfg.z_waypoint_tol_m
+            ):
+                path = path[1:]
+            if math.hypot(path[-1][0] - hx, path[-1][1] - hy) > 0.12:
+                path = [*path, home_goal]
+            self._active_path_3d = path
+            self._active_goal_3d = home_goal
+            self._progress_anchor = np.array(pos_xyz, dtype=np.float64)
+            self._progress_time = self._time_sec
+            return True
+
+        if _accept_path(
+            voxel_grid.plan_path_astar_3d(
+                pos_xyz,
+                home_goal,
+                robot_radius_xy_m=cfg.robot_radius_m,
+                robot_radius_z_m=cfg.robot_radius_z_m,
+            )
+        ):
+            return True
+
+        tight_xy = max(0.18, cfg.robot_radius_m * 0.72)
+        tight_z = max(0.14, cfg.robot_radius_z_m * 0.75)
+        for z_try in (float(cfg.cruise_z_m), 0.75, 1.35, 0.55):
+            if _accept_path(
+                voxel_grid.plan_path_astar_3d(
+                    pos_xyz,
+                    (hx, hy, z_try),
+                    robot_radius_xy_m=tight_xy,
+                    robot_radius_z_m=tight_z,
+                )
+            ):
+                return True
+
+        for radius in (0.20, 0.40):
+            for angle_idx in range(8):
+                ang = (2.0 * math.pi * angle_idx) / 8.0
+                alt_goal = (
+                    hx + radius * math.cos(ang),
+                    hy + radius * math.sin(ang),
+                    float(cfg.cruise_z_m),
+                )
+                if _accept_path(
+                    voxel_grid.plan_path_astar_3d(
+                        pos_xyz,
+                        alt_goal,
+                        robot_radius_xy_m=tight_xy,
+                        robot_radius_z_m=tight_z,
+                    )
+                ):
+                    return True
+        return False
+
     def step(
         self,
         frame: CameraFrame,
@@ -372,6 +548,7 @@ class VacuumExplorer:
         drone_yaw: float,
         grid: OccupancyGrid,
         dt: float,
+        voxel_grid: VoxelGrid | None = None,
     ) -> ExplorerCommand:
         """Compute the next velocity command and desired yaw from sensor + map state."""
         cfg = self.config
@@ -382,8 +559,13 @@ class VacuumExplorer:
 
         pos = np.asarray(drone_pos, dtype=np.float64)
         pos_xy = (float(pos[0]), float(pos[1]))
+        pos_xyz = (float(pos[0]), float(pos[1]), float(pos[2]))
         if self._home_xy is None:
             self._home_xy = pos_xy
+
+        if voxel_grid is not None:
+            return self._step_3d(frame, pos, pos_xy, pos_xyz, drone_yaw, voxel_grid, dt)
+
         coverage = grid.coverage_ratio(cfg.room_x_bounds, cfg.room_y_bounds)
         ahead_m, left_m, right_m = _depth_sector_stats(frame.depth_m)
         max_yaw_step = cfg.yaw_rate_rad_s * dt
@@ -657,4 +839,301 @@ class VacuumExplorer:
             frontiers=tuple(self._frontiers),
             min_depth_ahead_m=ahead_m,
             coverage_ratio=coverage,
+        )
+
+    def _step_3d(
+        self,
+        frame: CameraFrame,
+        pos: np.ndarray,
+        pos_xy: tuple[float, float],
+        pos_xyz: tuple[float, float, float],
+        drone_yaw: float,
+        voxel_grid: VoxelGrid,
+        dt: float,
+    ) -> ExplorerCommand:
+        cfg = self.config
+        coverage = voxel_grid.coverage_ratio_3d(cfg.room_x_bounds, cfg.room_y_bounds)
+        ahead_m, left_m, right_m = _depth_sector_stats(frame.depth_m)
+        max_yaw_step = cfg.yaw_rate_rad_s * dt
+
+        if (
+            self.state
+            in (ExplorerState.NAVIGATE, ExplorerState.PLAN_FRONTIER, ExplorerState.RETURN_HOME)
+            and ahead_m < cfg.safety_stop_m
+        ):
+            self.state = ExplorerState.AVOID_RECOVERY
+            self._recovery_timer = 0.65
+            self._recovery_turn_dir = 1.0 if left_m >= right_m else -1.0
+            self._active_path_3d = []
+
+        if self.state == ExplorerState.INITIAL_SCAN:
+            self._target_yaw = _wrap_angle(self._target_yaw + max_yaw_step)
+            self._scan_accum_rad += max_yaw_step
+            self._target_z = float(cfg.cruise_z_m)
+            action = self._velocity_action(0.0, 0.0, float(pos[2]), is_3d=True)
+            if self._scan_accum_rad >= (2.0 * math.pi + 0.15):
+                self.state = ExplorerState.PLAN_FRONTIER
+
+        elif self.state == ExplorerState.AVOID_RECOVERY:
+            self._recovery_timer -= dt
+            self._target_yaw = _wrap_angle(
+                self._target_yaw + self._recovery_turn_dir * max_yaw_step
+            )
+            vx = 0.0
+            vy = 0.0
+            if ahead_m < cfg.safety_backup_m:
+                back_speed = 0.25 * cfg.cruise_speed_scale
+                vx = -back_speed * math.cos(drone_yaw)
+                vy = -back_speed * math.sin(drone_yaw)
+            action = self._velocity_action(vx, vy, float(pos[2]), is_3d=True)
+            if self._recovery_timer <= 0.0 and ahead_m >= cfg.safety_stop_m:
+                self.state = (
+                    ExplorerState.RETURN_HOME
+                    if self._returning_home
+                    else ExplorerState.PLAN_FRONTIER
+                )
+
+        elif self.state == ExplorerState.PLAN_FRONTIER:
+            self._map_dirty = False
+            found = self._plan_next_frontier_3d(pos_xyz, voxel_grid, coverage)
+            action = self._velocity_action(0.0, 0.0, float(pos[2]), is_3d=True)
+            if found:
+                self.state = ExplorerState.NAVIGATE
+            elif cfg.enable_return_to_home and self._home_xy is not None:
+                self._returning_home = True
+                self._active_path_3d = []
+                self._frontiers_3d = []
+                self.state = ExplorerState.RETURN_HOME
+            else:
+                self.state = ExplorerState.COMPLETE
+
+        elif self.state == ExplorerState.NAVIGATE:
+            if self._map_dirty:
+                self._map_dirty = False
+                if self._active_goal_3d is not None:
+                    repath = voxel_grid.plan_path_astar_3d(
+                        start_world=pos_xyz,
+                        goal_world=self._active_goal_3d,
+                        robot_radius_xy_m=cfg.robot_radius_m,
+                        robot_radius_z_m=cfg.robot_radius_z_m,
+                    )
+                    if repath:
+                        if (
+                            len(repath) > 1
+                            and math.hypot(repath[0][0] - pos_xyz[0], repath[0][1] - pos_xyz[1])
+                            < cfg.waypoint_tol_m
+                            and abs(repath[0][2] - pos_xyz[2]) < cfg.z_waypoint_tol_m
+                        ):
+                            repath = repath[1:]
+                        self._active_path_3d = repath
+                    else:
+                        self._active_path_3d = []
+                        self.state = ExplorerState.PLAN_FRONTIER
+
+            if self.state == ExplorerState.NAVIGATE:
+                if self._progress_anchor is None or self._progress_anchor.size < 3:
+                    self._progress_anchor = np.array(pos_xyz, dtype=np.float64)
+                    self._progress_time = self._time_sec
+                elif float(np.linalg.norm(pos - self._progress_anchor)) >= 0.18:
+                    self._progress_anchor = np.array(pos_xyz, dtype=np.float64)
+                    self._progress_time = self._time_sec
+                elif (self._time_sec - self._progress_time) >= cfg.stuck_timeout_sec:
+                    self._blacklist_goal_3d(self._active_goal_3d)
+                    self._active_path_3d = []
+                    self.state = ExplorerState.PLAN_FRONTIER
+
+            if (
+                self.state == ExplorerState.NAVIGATE
+                and (self._time_sec - self._last_plan_time) >= cfg.replan_interval_sec
+            ):
+                if coverage >= cfg.target_coverage:
+                    self._active_path_3d = []
+                    self._frontiers_3d = []
+                    if cfg.enable_return_to_home and self._home_xy is not None:
+                        self._returning_home = True
+                        self.state = ExplorerState.RETURN_HOME
+                    else:
+                        self.state = ExplorerState.COMPLETE
+                else:
+                    self._frontiers_3d = voxel_grid.find_frontiers_3d(
+                        robot_radius_xy_m=cfg.robot_radius_m,
+                        robot_radius_z_m=cfg.robot_radius_z_m,
+                        min_cluster_voxels=6,
+                        room_x_bounds=cfg.room_x_bounds,
+                        room_y_bounds=cfg.room_y_bounds,
+                    )
+                    self._last_plan_time = self._time_sec
+
+            while self._active_path_3d:
+                wx, wy, wz = self._active_path_3d[0]
+                if (
+                    math.hypot(wx - pos_xyz[0], wy - pos_xyz[1]) <= cfg.waypoint_tol_m
+                    and abs(wz - pos_xyz[2]) <= cfg.z_waypoint_tol_m
+                ):
+                    self._active_path_3d.pop(0)
+                else:
+                    break
+
+            if self.state == ExplorerState.NAVIGATE and not self._active_path_3d:
+                self._rescan_origin_yaw = drone_yaw
+                self._rescan_phase = 0
+                self.state = ExplorerState.RESCAN
+                action = self._velocity_action(0.0, 0.0, float(pos[2]), is_3d=True)
+            elif self.state == ExplorerState.NAVIGATE:
+                wx, wy, wz = self._active_path_3d[0]
+                dx = wx - pos_xyz[0]
+                dy = wy - pos_xyz[1]
+                dist_xy = math.hypot(dx, dy)
+                desired_z = float(np.clip(wz, cfg.min_flight_z_m, cfg.max_flight_z_m))
+                self._target_z = desired_z
+                if dist_xy > 0.08:
+                    desired_yaw = math.atan2(dy, dx)
+                    self._target_yaw = _step_yaw(self._target_yaw, desired_yaw, max_yaw_step)
+                    yaw_err = abs(_wrap_angle(desired_yaw - drone_yaw))
+                else:
+                    yaw_err = 0.0
+                # Bidirectional altitude-first gate: climb or duck BEFORE entering portal.
+                if abs(desired_z - float(pos[2])) > cfg.climb_gate_m:
+                    speed = 0.0
+                elif yaw_err > 0.60:
+                    speed = 0.0
+                else:
+                    speed = cfg.cruise_speed_scale * max(0.0, math.cos(yaw_err))
+                    if dist_xy < 0.45:
+                        speed *= max(0.35, dist_xy / 0.45)
+                vx = speed * (dx / dist_xy) if dist_xy > 1e-6 else 0.0
+                vy = speed * (dy / dist_xy) if dist_xy > 1e-6 else 0.0
+                action = self._velocity_action(vx, vy, float(pos[2]), is_3d=True)
+            else:
+                action = self._velocity_action(0.0, 0.0, float(pos[2]), is_3d=True)
+
+        elif self.state == ExplorerState.RESCAN:
+            # Hold current altitude during rescan (do not snap up into an archway lintel).
+            sweep = cfg.rescan_sweep_rad
+            if self._rescan_phase == 0:
+                goal_yaw = _wrap_angle(self._rescan_origin_yaw + sweep)
+            else:
+                goal_yaw = _wrap_angle(self._rescan_origin_yaw - sweep)
+            self._target_yaw = _step_yaw(self._target_yaw, goal_yaw, max_yaw_step)
+            if abs(_wrap_angle(goal_yaw - self._target_yaw)) < 0.05:
+                if self._rescan_phase == 0:
+                    self._rescan_phase = 1
+                else:
+                    self.state = ExplorerState.PLAN_FRONTIER
+            action = self._velocity_action(0.0, 0.0, float(pos[2]), is_3d=True)
+
+        elif self.state == ExplorerState.RETURN_HOME:
+            assert self._home_xy is not None
+            hx, hy = self._home_xy
+            home_dist = math.hypot(hx - pos_xy[0], hy - pos_xy[1])
+            if home_dist <= cfg.home_arrive_tol_m:
+                self._active_path_3d = []
+                self._dock_settle_sec = 0.0
+                self._dock_elapsed_sec = 0.0
+                self.state = ExplorerState.DOCKING
+                action = self._velocity_action(0.0, 0.0, float(pos[2]), is_3d=True)
+            else:
+                need_replan = (
+                    not self._active_path_3d
+                    or self._map_dirty
+                    or (self._time_sec - self._last_plan_time) >= cfg.replan_interval_sec
+                )
+                if self._progress_anchor is None or self._progress_anchor.size < 3:
+                    self._progress_anchor = np.array(pos_xyz, dtype=np.float64)
+                    self._progress_time = self._time_sec
+                elif float(np.linalg.norm(pos - self._progress_anchor)) >= 0.18:
+                    self._progress_anchor = np.array(pos_xyz, dtype=np.float64)
+                    self._progress_time = self._time_sec
+                elif (self._time_sec - self._progress_time) >= cfg.stuck_timeout_sec:
+                    need_replan = True
+
+                if need_replan:
+                    self._map_dirty = False
+                    found_home = self._plan_path_to_home_3d(pos_xyz, voxel_grid)
+                    if not found_home:
+                        if home_dist <= 0.80:
+                            self._active_path_3d = [(hx, hy, float(cfg.cruise_z_m))]
+                        else:
+                            self._active_path_3d = []
+                            self._dock_settle_sec = 0.0
+                            self._dock_elapsed_sec = 0.0
+                            self.state = ExplorerState.DOCKING
+
+                while self._active_path_3d:
+                    wx, wy, wz = self._active_path_3d[0]
+                    if (
+                        math.hypot(wx - pos_xyz[0], wy - pos_xyz[1]) <= cfg.waypoint_tol_m
+                        and abs(wz - pos_xyz[2]) <= cfg.z_waypoint_tol_m
+                    ):
+                        self._active_path_3d.pop(0)
+                    else:
+                        break
+
+                if self.state == ExplorerState.RETURN_HOME and self._active_path_3d:
+                    wx, wy, wz = self._active_path_3d[0]
+                    dx = wx - pos_xyz[0]
+                    dy = wy - pos_xyz[1]
+                    dist_xy = math.hypot(dx, dy)
+                    desired_z = float(np.clip(wz, cfg.min_flight_z_m, cfg.max_flight_z_m))
+                    self._target_z = desired_z
+                    if dist_xy > 0.08:
+                        desired_yaw = math.atan2(dy, dx)
+                        self._target_yaw = _step_yaw(self._target_yaw, desired_yaw, max_yaw_step)
+                        yaw_err = abs(_wrap_angle(desired_yaw - drone_yaw))
+                    else:
+                        yaw_err = 0.0
+                    if abs(desired_z - float(pos[2])) > cfg.climb_gate_m:
+                        speed = 0.0
+                    elif yaw_err > 0.60:
+                        speed = 0.0
+                    else:
+                        speed = cfg.cruise_speed_scale * max(0.0, math.cos(yaw_err))
+                        if dist_xy < 0.45:
+                            speed *= max(0.35, dist_xy / 0.45)
+                    vx = speed * (dx / dist_xy) if dist_xy > 1e-6 else 0.0
+                    vy = speed * (dy / dist_xy) if dist_xy > 1e-6 else 0.0
+                    action = self._velocity_action(vx, vy, float(pos[2]), is_3d=True)
+                else:
+                    action = self._velocity_action(0.0, 0.0, float(pos[2]), is_3d=True)
+
+        elif self.state == ExplorerState.DOCKING:
+            self._dock_elapsed_sec += dt
+            hx, hy = self._home_xy if self._home_xy is not None else pos_xy
+            dx = hx - pos_xy[0]
+            dy = hy - pos_xy[1]
+            dist = math.hypot(dx, dy)
+            max_dock_v = 0.25 * cfg.cruise_speed_scale
+            vx = float(np.clip(0.8 * dx, -max_dock_v, max_dock_v))
+            vy = float(np.clip(0.8 * dy, -max_dock_v, max_dock_v))
+            if dist <= 0.35:
+                self._update_target_z(float(cfg.dock_z_m), dt)
+            action = self._velocity_action(vx, vy, float(pos[2]), is_3d=True)
+            settled = dist <= cfg.dock_xy_tol_m and abs(float(pos[2]) - cfg.dock_z_m) <= 0.08
+            if settled:
+                self._dock_settle_sec += dt
+            else:
+                self._dock_settle_sec = 0.0
+            if (
+                self._dock_settle_sec >= cfg.dock_hold_sec
+                or self._dock_elapsed_sec >= cfg.dock_timeout_sec
+            ):
+                self.docked_home = bool(dist <= max(cfg.dock_xy_tol_m * 1.5, 0.35))
+                self.state = ExplorerState.COMPLETE
+
+        else:  # ExplorerState.COMPLETE
+            hold_z = cfg.dock_z_m if self.docked_home else cfg.cruise_z_m
+            self._target_z = float(hold_z)
+            action = self._velocity_action(0.0, 0.0, float(pos[2]), target_z=hold_z, is_3d=True)
+
+        active_xy = tuple((p[0], p[1]) for p in self._active_path_3d)
+        return ExplorerCommand(
+            action=action,
+            target_yaw=self._target_yaw,
+            state=self.state,
+            active_path=active_xy,
+            frontiers=(),
+            min_depth_ahead_m=ahead_m,
+            coverage_ratio=coverage,
+            active_path_3d=tuple(self._active_path_3d),
+            frontiers_3d=tuple(self._frontiers_3d),
         )

@@ -67,6 +67,12 @@ from quadro_flies.mapping.visual_odometry import (
     VOEstimate,
     backproject_pixels_cam,
 )
+from quadro_flies.mapping.voxel_grid import (
+    FrontierCluster3D,
+    VoxelGrid,
+    VoxelGridConfig,
+    extract_3d_scan,
+)
 
 __all__ = [
     "ColmapCamera",
@@ -77,6 +83,7 @@ __all__ = [
     "ColmapVerifyConfig",
     "ColmapVerifyResult",
     "FrontierCluster",
+    "FrontierCluster3D",
     "LoopClosureEvent",
     "OccupancyGrid",
     "OccupancyGridConfig",
@@ -95,12 +102,15 @@ __all__ = [
     "VOConfig",
     "VOEstimate",
     "VisualSlamSystem",
+    "VoxelGrid",
+    "VoxelGridConfig",
     "align_poses_sim3",
     "backproject_depth_to_world",
     "backproject_pixels_cam",
     "camera_to_world_rotation",
     "compute_slam_drift_metrics",
     "evaluate_poses_against_gt",
+    "extract_3d_scan",
     "extract_elevation_points",
     "extract_horizontal_scan",
     "load_colmap_cameras_txt",
