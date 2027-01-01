@@ -141,7 +141,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     explore_parser.add_argument(
         "--layout",
-        choices=("default", "cluttered", "furniture", "apartment"),
+        choices=("default", "cluttered", "furniture", "apartment", "multilevel"),
         default="default",
         help="Room obstacle preset (default: default).",
     )
@@ -212,6 +212,31 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable automatic Return-to-Home docking when exploration completes.",
     )
+    mode_3d = explore_parser.add_mutually_exclusive_group()
+    mode_3d.add_argument(
+        "--3d",
+        dest="enable_3d",
+        action="store_true",
+        default=None,
+        help="Enable true 3D voxel mapping and 3D A* flight planning.",
+    )
+    mode_3d.add_argument(
+        "--no-3d",
+        dest="enable_3d",
+        action="store_false",
+        help="Disable 3D voxel mapping (use 2D/2.5D grid even on 'multilevel').",
+    )
+    explore_parser.add_argument(
+        "--voxel-resolution",
+        type=float,
+        default=0.10,
+        help="3D voxel grid resolution in meters (default: 0.10).",
+    )
+    explore_parser.add_argument(
+        "--save-voxel-ply",
+        default=None,
+        help="Optional path to export colored occupied 3D voxels as ASCII .ply.",
+    )
 
     colmap_parser = subparsers.add_parser(
         "colmap-verify",
@@ -239,7 +264,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     colmap_parser.add_argument(
         "--layout",
-        choices=("default", "cluttered", "furniture", "apartment"),
+        choices=("default", "cluttered", "furniture", "apartment", "multilevel"),
         default="default",
         help="Room preset when --capture is set (default: default).",
     )
@@ -385,6 +410,9 @@ def _cmd_explore(args: argparse.Namespace) -> int:
         imu_yaw_drift_deg_s=args.imu_yaw_drift_deg_s,
         enable_25d=not args.no_25d,
         enable_rth=not args.no_rth,
+        enable_3d=args.enable_3d,
+        voxel_resolution_m=args.voxel_resolution,
+        save_voxel_ply=args.save_voxel_ply,
     )
     home_err_str = f"{result.home_error_m:.3f}m" if result.home_error_m is not None else "n/a"
     print(
@@ -415,6 +443,15 @@ def _cmd_explore(args: argparse.Namespace) -> int:
         print(f"Saved map NPZ: {result.map_npz_path}")
     if result.trajectory_png_path is not None:
         print(f"Saved trajectory PNG: {result.trajectory_png_path}")
+    if result.voxel_occupied_count > 0:
+        print(
+            f"  3D Voxels: occ={result.voxel_occupied_count}, "
+            f"z_range=[{result.min_flight_z_m:.2f}, {result.max_flight_z_m:.2f}]m"
+        )
+    if result.voxel_ply_path is not None:
+        print(f"Saved 3D voxel PLY: {result.voxel_ply_path}")
+    if result.voxel_iso_png_path is not None:
+        print(f"Saved 3D isometric PNG: {result.voxel_iso_png_path}")
     if result.colmap_dir is not None:
         print(f"Exported COLMAP dataset: {result.colmap_dir}")
     return 0

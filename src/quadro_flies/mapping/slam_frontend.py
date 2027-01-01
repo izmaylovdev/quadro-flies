@@ -37,6 +37,7 @@ from quadro_flies.mapping.visual_odometry import (
     _zero_indexed_intrinsics,
     backproject_pixels_cam,
 )
+from quadro_flies.mapping.voxel_grid import VoxelGridConfig, extract_3d_scan
 
 
 @dataclass(frozen=True)
@@ -60,6 +61,8 @@ class SlamConfig:
     loop_cooldown_kfs: int = 2
     vo_config: VOConfig = field(default_factory=VOConfig)
     grid_config: OccupancyGridConfig = field(default_factory=OccupancyGridConfig)
+    capture_3d_scan: bool = False
+    voxel_config: VoxelGridConfig | None = None
 
 
 @dataclass
@@ -80,6 +83,11 @@ class SlamKeyframe:
     elev_body_xyz: np.ndarray = field(
         default_factory=lambda: np.zeros((0, 3), dtype=np.float32)
     )
+    scan_3d_body_xyz: np.ndarray = field(
+        default_factory=lambda: np.zeros((0, 3), dtype=np.float32)
+    )
+    scan_3d_is_hit: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=bool))
+    scan_3d_rgb: np.ndarray = field(default_factory=lambda: np.zeros((0, 3), dtype=np.uint8))
 
 
 @dataclass(frozen=True)
@@ -127,16 +135,18 @@ class VisualSlamSystem:
         self.loop_events.clear()
         self._last_loop_kf_id = -999
 
-    def _should_add_keyframe(self, cur_pose: Pose2D) -> bool:
+    def _should_add_keyframe(self, cur_pose: Pose2D, cur_z: float | None = None) -> bool:
         if len(self.keyframes) >= self.config.max_keyframes:
             return False
         if not self.keyframes:
             return True
-        prev = self.keyframes[-1].pose
-        dist = math.hypot(cur_pose.x - prev.x, cur_pose.y - prev.y)
+        prev = self.keyframes[-1]
+        dist = math.hypot(cur_pose.x - prev.pose.x, cur_pose.y - prev.pose.y)
         if dist >= self.config.kf_min_translation_m:
             return True
-        rot_deg = math.degrees(abs(wrap_angle(cur_pose.yaw - prev.yaw)))
+        if cur_z is not None and abs(float(cur_z) - prev.z_m) >= self.config.kf_min_translation_m:
+            return True
+        rot_deg = math.degrees(abs(wrap_angle(cur_pose.yaw - prev.pose.yaw)))
         return rot_deg >= self.config.kf_min_rotation_deg
 
     def _extract_orb_features(
@@ -317,7 +327,7 @@ class VisualSlamSystem:
         loop_closed = False
         loop_event: LoopClosureEvent | None = None
 
-        if self._should_add_keyframe(cur_pose):
+        if self._should_add_keyframe(cur_pose, cur_z=float(drone_pos[2])):
             gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
             orb_xy, orb_desc, orb_pts3d, orb_valid = self._extract_orb_features(
                 gray=gray,
@@ -343,6 +353,19 @@ class VisualSlamSystem:
                 )
             else:
                 elev_pts = np.zeros((0, 3), dtype=np.float32)
+            if self.config.capture_3d_scan:
+                s3d_pts, s3d_hit, s3d_rgb = extract_3d_scan(
+                    depth_m=depth_m,
+                    rgb=rgb,
+                    intrinsics=intrinsics,
+                    camera_offset_body=self.config.vo_config.camera_offset_body,
+                    pitch_deg=pitch_deg,
+                    config=self.config.voxel_config,
+                )
+            else:
+                s3d_pts = np.zeros((0, 3), dtype=np.float32)
+                s3d_hit = np.zeros((0,), dtype=bool)
+                s3d_rgb = np.zeros((0, 3), dtype=np.uint8)
             kf_id = self.pose_graph.add_node(cur_pose)
             new_kf = SlamKeyframe(
                 kf_id=kf_id,
@@ -357,6 +380,9 @@ class VisualSlamSystem:
                 scan_body_xy=scan_xy,
                 scan_is_hit=scan_hit,
                 elev_body_xyz=elev_pts,
+                scan_3d_body_xyz=s3d_pts,
+                scan_3d_is_hit=s3d_hit,
+                scan_3d_rgb=s3d_rgb,
             )
             if kf_id > 0:
                 prev_kf = self.keyframes[-1]
