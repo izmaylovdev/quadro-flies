@@ -10,6 +10,7 @@ import numpy as np
 from gym_pybullet_drones.utils.utils import sync
 
 from quadro_flies.envs.room_aviary import RoomAviary
+from quadro_flies.mapping.colmap_verify import ColmapVerifyConfig, run_colmap_verification
 from quadro_flies.sim.demo_flight import run_demo_flight
 from quadro_flies.sim.explore_demo import run_explore_demo
 from quadro_flies.sim.pov_demo import run_pov_flow_demo, run_pov_manual_flight
@@ -190,6 +191,66 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Close GUI windows automatically when duration ends.",
     )
 
+    colmap_parser = subparsers.add_parser(
+        "colmap-verify",
+        help="Validate a COLMAP export end-to-end with pycolmap (triangulation + SfM).",
+    )
+    colmap_parser.add_argument(
+        "dataset_dir",
+        help="Path to an existing --export-colmap dataset (or target directory with --capture).",
+    )
+    colmap_parser.add_argument(
+        "--capture",
+        action="store_true",
+        help="Run a headless autonomous exploration flight first to generate the dataset.",
+    )
+    colmap_parser.add_argument(
+        "--mode",
+        choices=("both", "sfm", "triangulate"),
+        default="both",
+        help="Verification pipeline to execute (default: both).",
+    )
+    colmap_parser.add_argument(
+        "--output-dir",
+        default=None,
+        help="Directory for COLMAP database, models, PLY clouds, and report JSON.",
+    )
+    colmap_parser.add_argument(
+        "--layout",
+        choices=("default", "cluttered"),
+        default="default",
+        help="Room preset when --capture is set (default: default).",
+    )
+    colmap_parser.add_argument(
+        "--duration",
+        type=float,
+        default=35.0,
+        help="Exploration duration in seconds when --capture is set (default: 35.0).",
+    )
+    colmap_parser.add_argument(
+        "--width",
+        type=int,
+        default=320,
+        help="POV camera width in pixels when --capture is set (default: 320).",
+    )
+    colmap_parser.add_argument(
+        "--height",
+        type=int,
+        default=240,
+        help="POV camera height in pixels when --capture is set (default: 240).",
+    )
+    colmap_parser.add_argument(
+        "--max-features",
+        type=int,
+        default=4096,
+        help="Maximum SIFT features per image (default: 4096).",
+    )
+    colmap_parser.add_argument(
+        "--refine-intrinsics",
+        action="store_true",
+        help="Allow bundle adjustment to refine focal length.",
+    )
+
     return parser
 
 
@@ -316,6 +377,68 @@ def _cmd_explore(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_colmap_verify(args: argparse.Namespace) -> int:
+    if args.capture:
+        exp = run_explore_demo(
+            gui=False,
+            layout=args.layout,
+            duration_sec=args.duration,
+            width=args.width,
+            height=args.height,
+            export_colmap_dir=args.dataset_dir,
+        )
+        print(
+            f"Captured dataset: frames={exp.total_frames}, "
+            f"coverage={exp.coverage_ratio * 100:.1f}%, "
+            f"collisions={exp.collisions}, "
+            f"keyframes={exp.keyframes_exported}"
+        )
+
+    cfg = ColmapVerifyConfig(
+        mode=args.mode,
+        max_num_features=args.max_features,
+        refine_intrinsics=args.refine_intrinsics,
+    )
+    res = run_colmap_verification(
+        dataset_dir=args.dataset_dir,
+        output_dir=args.output_dir,
+        config=cfg,
+    )
+    if res.triangulate is not None:
+        tri = res.triangulate
+        print(
+            f"[Triangulate] reg={tri.num_registered_images}/{tri.num_input_images}, "
+            f"points3D={tri.num_points3d}, "
+            f"reproj={tri.mean_reprojection_error_px:.3f}px, "
+            f"track={tri.mean_track_length:.2f}, "
+            f"time={tri.elapsed_sec:.1f}s"
+        )
+        print(f"  PLY: {tri.ply_path}")
+    if res.sfm is not None:
+        sfm = res.sfm
+        pm = sfm.pose_metrics
+        print(
+            f"[SfM] reg={sfm.num_registered_images}/{sfm.num_input_images} "
+            f"({pm.registration_ratio * 100:.1f}%), "
+            f"points3D={sfm.num_points3d}, "
+            f"reproj={sfm.mean_reprojection_error_px:.3f}px, "
+            f"track={sfm.mean_track_length:.2f}, "
+            f"time={sfm.elapsed_sec:.1f}s"
+        )
+        if pm is not None:
+            print(
+                f"  Pose vs GT (Sim3 scale={pm.sim3_scale:.3f}): "
+                f"ATE RMSE={pm.ate_rmse_m:.4f}m (med={pm.ate_median_m:.4f}m, "
+                f"max={pm.ate_max_m:.4f}m), "
+                f"Rot med={pm.rot_median_deg:.2f}deg (max={pm.rot_max_deg:.2f}deg)"
+            )
+        print(f"  PLY: {sfm.ply_path}")
+    if res.comparison_png is not None:
+        print(f"  Comparison plot: {res.comparison_png}")
+    print(f"  Report JSON: {res.report_json}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -327,5 +450,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_pov_demo(args)
     if args.command == "explore":
         return _cmd_explore(args)
+    if args.command == "colmap-verify":
+        return _cmd_colmap_verify(args)
     parser.error(f"Unknown command: {args.command}")
     return 2

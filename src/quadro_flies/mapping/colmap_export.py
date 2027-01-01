@@ -264,6 +264,9 @@ class ColmapExporter:
                 "View the depth-projected point cloud immediately:",
                 f"  Open {ply_path.name} in MeshLab, CloudCompare, or Blender.",
                 "",
+                "Recommended: Automated end-to-end verification with pycolmap:",
+                f"  quadro-flies colmap-verify {self.output_dir}",
+                "",
                 "Option A: Full automatic COLMAP Structure-from-Motion (from images only):",
                 f"  colmap automatic_reconstructor --workspace_path {self.output_dir} "
                 f"--image_path {self.images_dir}",

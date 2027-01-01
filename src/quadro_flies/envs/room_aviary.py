@@ -71,7 +71,10 @@ class RoomAviary(BaseRLAviary):
         self._tex_paths: RoomTexturePaths | None = None
         if self.config.enable_textures:
             self._tex_dir = tempfile.TemporaryDirectory(prefix="quadro_flies_tex_")
-            self._tex_paths = write_room_textures(Path(self._tex_dir.name))
+            self._tex_paths = write_room_textures(
+                Path(self._tex_dir.name),
+                num_obstacles=max(1, len(self.config.obstacles)),
+            )
 
         super().__init__(
             drone_model=drone_model,
@@ -130,14 +133,18 @@ class RoomAviary(BaseRLAviary):
 
         # Reload texture IDs on every reset because BaseAviary.reset() calls
         # p.resetSimulation(), which invalidates previously loaded texture IDs.
-        wall_tex_id: int | None = None
-        obstacle_tex_id: int | None = None
+        wall_tex_ids: list[int] = []
+        obstacle_tex_ids: list[int] = []
         floor_tex_id: int | None = None
         if self.config.enable_textures and self._tex_paths is not None:
-            wall_tex_id = p.loadTexture(str(self._tex_paths.wall), physicsClientId=self.CLIENT)
-            obstacle_tex_id = p.loadTexture(
-                str(self._tex_paths.obstacle), physicsClientId=self.CLIENT
-            )
+            wall_files = self._tex_paths.walls or (self._tex_paths.wall,)
+            obstacle_files = self._tex_paths.obstacles or (self._tex_paths.obstacle,)
+            wall_tex_ids = [
+                p.loadTexture(str(wp), physicsClientId=self.CLIENT) for wp in wall_files
+            ]
+            obstacle_tex_ids = [
+                p.loadTexture(str(op), physicsClientId=self.CLIENT) for op in obstacle_files
+            ]
             floor_tex_id = p.loadTexture(str(self._tex_paths.floor), physicsClientId=self.CLIENT)
             if hasattr(self, "PLANE_ID"):
                 p.changeVisualShape(
@@ -148,13 +155,14 @@ class RoomAviary(BaseRLAviary):
                     physicsClientId=self.CLIENT,
                 )
 
-        for obstacle in self.config.obstacles:
+        for idx, obstacle in enumerate(self.config.obstacles):
             collision_id = p.createCollisionShape(
                 p.GEOM_BOX,
                 halfExtents=obstacle.half_extents,
                 physicsClientId=self.CLIENT,
             )
-            rgba = (1.0, 1.0, 1.0, 1.0) if obstacle_tex_id is not None else obstacle.rgba
+            obs_tex_id = obstacle_tex_ids[idx % len(obstacle_tex_ids)] if obstacle_tex_ids else None
+            rgba = (1.0, 1.0, 1.0, 1.0) if obs_tex_id is not None else obstacle.rgba
             visual_id = p.createVisualShape(
                 p.GEOM_BOX,
                 halfExtents=obstacle.half_extents,
@@ -168,18 +176,18 @@ class RoomAviary(BaseRLAviary):
                 basePosition=obstacle.position,
                 physicsClientId=self.CLIENT,
             )
-            if obstacle_tex_id is not None:
+            if obs_tex_id is not None:
                 p.changeVisualShape(
                     body_id,
                     -1,
                     rgbaColor=(1.0, 1.0, 1.0, 1.0),
-                    textureUniqueId=obstacle_tex_id,
+                    textureUniqueId=obs_tex_id,
                     physicsClientId=self.CLIENT,
                 )
             self.obstacle_ids.append(body_id)
 
         if self.config.include_walls:
-            self._spawn_walls(wall_tex_id=wall_tex_id)
+            self._spawn_walls(wall_tex_ids=wall_tex_ids)
 
         goal_visual_id = p.createVisualShape(
             p.GEOM_SPHERE,
@@ -194,7 +202,7 @@ class RoomAviary(BaseRLAviary):
             physicsClientId=self.CLIENT,
         )
 
-    def _spawn_walls(self, wall_tex_id: int | None) -> None:
+    def _spawn_walls(self, wall_tex_ids: list[int] | None) -> None:
         """Spawn 4 perimeter walls whose inner faces align with room bounds."""
         x_min, x_max = self.config.x_bounds
         y_min, y_max = self.config.y_bounds
@@ -215,8 +223,9 @@ class RoomAviary(BaseRLAviary):
             ((cx, y_max + half_t, cz), (half_x, half_t, half_z)),      # +Y wall
             ((cx, y_min - half_t, cz), (half_x, half_t, half_z)),      # -Y wall
         )
-        rgba = (1.0, 1.0, 1.0, 1.0) if wall_tex_id is not None else (0.78, 0.80, 0.84, 1.0)
-        for pos, half_extents in wall_specs:
+        has_tex = bool(wall_tex_ids)
+        rgba = (1.0, 1.0, 1.0, 1.0) if has_tex else (0.78, 0.80, 0.84, 1.0)
+        for idx, (pos, half_extents) in enumerate(wall_specs):
             col_id = p.createCollisionShape(
                 p.GEOM_BOX,
                 halfExtents=half_extents,
@@ -235,12 +244,13 @@ class RoomAviary(BaseRLAviary):
                 basePosition=pos,
                 physicsClientId=self.CLIENT,
             )
-            if wall_tex_id is not None:
+            if wall_tex_ids:
+                tex_id = wall_tex_ids[idx % len(wall_tex_ids)]
                 p.changeVisualShape(
                     body_id,
                     -1,
                     rgbaColor=(1.0, 1.0, 1.0, 1.0),
-                    textureUniqueId=wall_tex_id,
+                    textureUniqueId=tex_id,
                     physicsClientId=self.CLIENT,
                 )
             self.wall_ids.append(body_id)
