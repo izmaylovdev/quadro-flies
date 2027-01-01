@@ -36,6 +36,9 @@ class ExplorerConfig:
     robot_radius_m: float = 0.28
     safety_stop_m: float = 0.48
     safety_backup_m: float = 0.34
+    enable_dynamic_avoidance: bool = False
+    dynamic_avoid_m: float = 0.80
+    dynamic_closing_speed_m_s: float = 0.30
     waypoint_tol_m: float = 0.22
     target_coverage: float = 0.97
     replan_interval_sec: float = 2.5
@@ -87,7 +90,7 @@ def _step_yaw(current_rad: float, desired_rad: float, max_delta_rad: float) -> f
 
 
 def _depth_sector_stats(depth_m: np.ndarray) -> tuple[float, float, float]:
-    """Return ``(ahead_5pct_m, left_median_m, right_median_m)`` from center band."""
+    """Return ``(ahead_5pct_m, left_median_m, right_median_m)`` (NaN-safe)."""
     h, w = depth_m.shape[:2]
     y0 = int(h * 0.30)
     y1 = max(y0 + 1, int(h * 0.70))
@@ -97,10 +100,54 @@ def _depth_sector_stats(depth_m: np.ndarray) -> tuple[float, float, float]:
     left = band[:, :t1]
     center = band[:, t1:t2]
     right = band[:, t2:]
-    ahead_5pct = float(np.percentile(center, 5))
-    left_med = float(np.median(left))
-    right_med = float(np.median(right))
+    c_fin = center[np.isfinite(center)]
+    l_fin = left[np.isfinite(left)]
+    r_fin = right[np.isfinite(right)]
+    ahead_5pct = float(np.percentile(c_fin, 5)) if c_fin.size > 0 else 10.0
+    left_med = float(np.median(l_fin)) if l_fin.size > 0 else 10.0
+    right_med = float(np.median(r_fin)) if r_fin.size > 0 else 10.0
     return ahead_5pct, left_med, right_med
+
+
+def _apply_proximity_repulsion(
+    action: np.ndarray,
+    drone_yaw: float,
+    proximity_ring_m: tuple[float, float, float, float] | None,
+    cur_z: float,
+    target_z: float,
+    is_3d: bool = False,
+    trigger_m: float = 0.58,
+    max_push: float = 0.75,
+) -> np.ndarray:
+    """Blend artificial potential-field repulsion from 4-way ToF ring into velocity."""
+    if proximity_ring_m is None:
+        return action
+    front_m, left_m, back_m, right_m = proximity_ring_m
+
+    def _push(d: float) -> float:
+        if not math.isfinite(d) or d >= trigger_m:
+            return 0.0
+        return max_push * ((trigger_m - max(0.0, d)) / trigger_m)
+
+    rx_b = _push(back_m) - _push(front_m)
+    ry_b = _push(right_m) - _push(left_m)
+    if math.hypot(rx_b, ry_b) <= 1e-4:
+        return action
+
+    cy, sy = math.cos(drone_yaw), math.sin(drone_yaw)
+    rx_w = cy * rx_b - sy * ry_b
+    ry_w = sy * rx_b + cy * ry_b
+    cur_speed = float(action[0, 3])
+    vx = float(action[0, 0]) * cur_speed + rx_w
+    vy = float(action[0, 1]) * cur_speed + ry_w
+    vz_min = -0.42 if is_3d else -0.35
+    vz = float(np.clip(1.8 * (float(target_z) - float(cur_z)), vz_min, 0.45))
+    vec = np.array([vx, vy, vz], dtype=np.float64)
+    mag = float(np.linalg.norm(vec))
+    if mag < 1e-4:
+        return np.zeros((1, 4), dtype=np.float32)
+    unit = vec / mag
+    return np.array([[unit[0], unit[1], unit[2], float(np.clip(mag, 0.0, 1.0))]], dtype=np.float32)
 
 
 class VacuumExplorer:
@@ -147,6 +194,9 @@ class VacuumExplorer:
         self._dock_elapsed_sec = 0.0
         self.docked_home = False
         self._map_dirty = False
+        self._prev_ahead_m: float | None = None
+        self._prev_yaw: float | None = None
+        self._dyn_close_streak: int = 0
 
     def reset(
         self,
@@ -182,10 +232,17 @@ class VacuumExplorer:
         self._dock_elapsed_sec = 0.0
         self.docked_home = False
         self._map_dirty = False
+        self._prev_ahead_m = None
+        self._prev_yaw = None
+        self._dyn_close_streak = 0
 
     def command_return_home(self) -> None:
         """Interrupt exploration and navigate back to the home docking pad."""
-        if self.state in (ExplorerState.DOCKING, ExplorerState.COMPLETE):
+        if self._returning_home or self.state in (
+            ExplorerState.RETURN_HOME,
+            ExplorerState.DOCKING,
+            ExplorerState.COMPLETE,
+        ):
             return
         self._returning_home = True
         self._active_path = []
@@ -549,6 +606,7 @@ class VacuumExplorer:
         grid: OccupancyGrid,
         dt: float,
         voxel_grid: VoxelGrid | None = None,
+        proximity_ring_m: tuple[float, float, float, float] | None = None,
     ) -> ExplorerCommand:
         """Compute the next velocity command and desired yaw from sensor + map state."""
         cfg = self.config
@@ -564,18 +622,58 @@ class VacuumExplorer:
             self._home_xy = pos_xy
 
         if voxel_grid is not None:
-            return self._step_3d(frame, pos, pos_xy, pos_xyz, drone_yaw, voxel_grid, dt)
+            return self._step_3d(
+                frame,
+                pos,
+                pos_xy,
+                pos_xyz,
+                drone_yaw,
+                voxel_grid,
+                dt,
+                proximity_ring_m=proximity_ring_m,
+            )
 
         coverage = grid.coverage_ratio(cfg.room_x_bounds, cfg.room_y_bounds)
         ahead_m, left_m, right_m = _depth_sector_stats(frame.depth_m)
+        yaw_rate = (
+            0.0 if self._prev_yaw is None else abs(_wrap_angle(drone_yaw - self._prev_yaw)) / dt
+        )
+        closing_v = 0.0 if self._prev_ahead_m is None else (self._prev_ahead_m - ahead_m) / dt
+        is_continuous_close = (
+            self._prev_ahead_m is not None
+            and yaw_rate < 0.35
+            and ahead_m < cfg.dynamic_avoid_m
+            and self._prev_ahead_m < (cfg.dynamic_avoid_m + 0.35)
+            and cfg.dynamic_closing_speed_m_s < closing_v < 2.5
+        )
+        self._dyn_close_streak = (self._dyn_close_streak + 1) if is_continuous_close else 0
+        self._prev_ahead_m = ahead_m
+        self._prev_yaw = drone_yaw
         max_yaw_step = cfg.yaw_rate_rad_s * dt
 
         # Reactive depth safety shield active while planning, navigating, or returning home.
         # Disabled during DOCKING so floor proximity does not trigger false avoidance.
+        # While spinning in place to align with a waypoint, only trigger on emergency proximity.
+        target_xy: tuple[float, float] | None = (
+            self._active_path[0]
+            if self._active_path
+            else (self._home_xy if self.state == ExplorerState.RETURN_HOME else None)
+        )
+        turning_in_place = False
+        if (
+            self.state == ExplorerState.RETURN_HOME
+            and target_xy is not None
+            and math.hypot(target_xy[0] - pos_xy[0], target_xy[1] - pos_xy[1]) > 0.08
+        ):
+            des_yaw = math.atan2(target_xy[1] - pos_xy[1], target_xy[0] - pos_xy[0])
+            turning_in_place = abs(_wrap_angle(des_yaw - drone_yaw)) > 0.60
+        static_thresh = 0.22 if turning_in_place else cfg.safety_stop_m
+        close_static = ahead_m < static_thresh
+        close_dynamic = cfg.enable_dynamic_avoidance and (self._dyn_close_streak >= 2)
         if (
             self.state
             in (ExplorerState.NAVIGATE, ExplorerState.PLAN_FRONTIER, ExplorerState.RETURN_HOME)
-            and ahead_m < cfg.safety_stop_m
+            and (close_static or close_dynamic)
         ):
             self.state = ExplorerState.AVOID_RECOVERY
             self._recovery_timer = 0.65
@@ -595,12 +693,26 @@ class VacuumExplorer:
             self._target_yaw = _wrap_angle(
                 self._target_yaw + self._recovery_turn_dir * max_yaw_step
             )
-            vx = 0.0
-            vy = 0.0
-            if ahead_m < cfg.safety_backup_m:
-                back_speed = 0.25 * cfg.cruise_speed_scale
-                vx = -back_speed * math.cos(drone_yaw)
-                vy = -back_speed * math.sin(drone_yaw)
+            if cfg.enable_dynamic_avoidance:
+                if ahead_m < cfg.dynamic_avoid_m:
+                    side_angle = drone_yaw + self._recovery_turn_dir * (math.pi * 0.5)
+                    side_speed = 0.30 * cfg.cruise_speed_scale
+                    vx = side_speed * math.cos(side_angle)
+                    vy = side_speed * math.sin(side_angle)
+                else:
+                    vx = 0.0
+                    vy = 0.0
+                if ahead_m < max(cfg.safety_backup_m, cfg.safety_stop_m):
+                    back_speed = 0.25 * cfg.cruise_speed_scale
+                    vx -= back_speed * math.cos(drone_yaw)
+                    vy -= back_speed * math.sin(drone_yaw)
+            else:
+                vx = 0.0
+                vy = 0.0
+                if ahead_m < cfg.safety_backup_m:
+                    back_speed = 0.25 * cfg.cruise_speed_scale
+                    vx = -back_speed * math.cos(drone_yaw)
+                    vy = -back_speed * math.sin(drone_yaw)
             action = self._velocity_action(vx, vy, float(pos[2]))
             if self._recovery_timer <= 0.0 and ahead_m >= cfg.safety_stop_m:
                 self.state = (
@@ -831,6 +943,16 @@ class VacuumExplorer:
             self._target_z = float(hold_z)
             action = self._velocity_action(0.0, 0.0, float(pos[2]), target_z=hold_z)
 
+        if self.state not in (ExplorerState.DOCKING, ExplorerState.COMPLETE):
+            action = _apply_proximity_repulsion(
+                action=action,
+                drone_yaw=drone_yaw,
+                proximity_ring_m=proximity_ring_m,
+                cur_z=float(pos[2]),
+                target_z=self._target_z,
+                is_3d=False,
+            )
+
         return ExplorerCommand(
             action=action,
             target_yaw=self._target_yaw,
@@ -850,16 +972,47 @@ class VacuumExplorer:
         drone_yaw: float,
         voxel_grid: VoxelGrid,
         dt: float,
+        proximity_ring_m: tuple[float, float, float, float] | None = None,
     ) -> ExplorerCommand:
         cfg = self.config
         coverage = voxel_grid.coverage_ratio_3d(cfg.room_x_bounds, cfg.room_y_bounds)
         ahead_m, left_m, right_m = _depth_sector_stats(frame.depth_m)
+        yaw_rate = (
+            0.0 if self._prev_yaw is None else abs(_wrap_angle(drone_yaw - self._prev_yaw)) / dt
+        )
+        closing_v = 0.0 if self._prev_ahead_m is None else (self._prev_ahead_m - ahead_m) / dt
+        is_continuous_close = (
+            self._prev_ahead_m is not None
+            and yaw_rate < 0.35
+            and ahead_m < cfg.dynamic_avoid_m
+            and self._prev_ahead_m < (cfg.dynamic_avoid_m + 0.35)
+            and cfg.dynamic_closing_speed_m_s < closing_v < 2.5
+        )
+        self._dyn_close_streak = (self._dyn_close_streak + 1) if is_continuous_close else 0
+        self._prev_ahead_m = ahead_m
+        self._prev_yaw = drone_yaw
         max_yaw_step = cfg.yaw_rate_rad_s * dt
 
+        target_xy_3d: tuple[float, float] | None = (
+            (self._active_path_3d[0][0], self._active_path_3d[0][1])
+            if self._active_path_3d
+            else (self._home_xy if self.state == ExplorerState.RETURN_HOME else None)
+        )
+        turning_in_place = False
+        if (
+            self.state == ExplorerState.RETURN_HOME
+            and target_xy_3d is not None
+            and math.hypot(target_xy_3d[0] - pos_xy[0], target_xy_3d[1] - pos_xy[1]) > 0.08
+        ):
+            des_yaw = math.atan2(target_xy_3d[1] - pos_xy[1], target_xy_3d[0] - pos_xy[0])
+            turning_in_place = abs(_wrap_angle(des_yaw - drone_yaw)) > 0.60
+        static_thresh = 0.22 if turning_in_place else cfg.safety_stop_m
+        close_static = ahead_m < static_thresh
+        close_dynamic = cfg.enable_dynamic_avoidance and (self._dyn_close_streak >= 2)
         if (
             self.state
             in (ExplorerState.NAVIGATE, ExplorerState.PLAN_FRONTIER, ExplorerState.RETURN_HOME)
-            and ahead_m < cfg.safety_stop_m
+            and (close_static or close_dynamic)
         ):
             self.state = ExplorerState.AVOID_RECOVERY
             self._recovery_timer = 0.65
@@ -879,12 +1032,26 @@ class VacuumExplorer:
             self._target_yaw = _wrap_angle(
                 self._target_yaw + self._recovery_turn_dir * max_yaw_step
             )
-            vx = 0.0
-            vy = 0.0
-            if ahead_m < cfg.safety_backup_m:
-                back_speed = 0.25 * cfg.cruise_speed_scale
-                vx = -back_speed * math.cos(drone_yaw)
-                vy = -back_speed * math.sin(drone_yaw)
+            if cfg.enable_dynamic_avoidance:
+                if ahead_m < cfg.dynamic_avoid_m:
+                    side_angle = drone_yaw + self._recovery_turn_dir * (math.pi * 0.5)
+                    side_speed = 0.30 * cfg.cruise_speed_scale
+                    vx = side_speed * math.cos(side_angle)
+                    vy = side_speed * math.sin(side_angle)
+                else:
+                    vx = 0.0
+                    vy = 0.0
+                if ahead_m < max(cfg.safety_backup_m, cfg.safety_stop_m):
+                    back_speed = 0.25 * cfg.cruise_speed_scale
+                    vx -= back_speed * math.cos(drone_yaw)
+                    vy -= back_speed * math.sin(drone_yaw)
+            else:
+                vx = 0.0
+                vy = 0.0
+                if ahead_m < cfg.safety_backup_m:
+                    back_speed = 0.25 * cfg.cruise_speed_scale
+                    vx = -back_speed * math.cos(drone_yaw)
+                    vy = -back_speed * math.sin(drone_yaw)
             action = self._velocity_action(vx, vy, float(pos[2]), is_3d=True)
             if self._recovery_timer <= 0.0 and ahead_m >= cfg.safety_stop_m:
                 self.state = (
@@ -1124,6 +1291,16 @@ class VacuumExplorer:
             hold_z = cfg.dock_z_m if self.docked_home else cfg.cruise_z_m
             self._target_z = float(hold_z)
             action = self._velocity_action(0.0, 0.0, float(pos[2]), target_z=hold_z, is_3d=True)
+
+        if self.state not in (ExplorerState.DOCKING, ExplorerState.COMPLETE):
+            action = _apply_proximity_repulsion(
+                action=action,
+                drone_yaw=drone_yaw,
+                proximity_ring_m=proximity_ring_m,
+                cur_z=float(pos[2]),
+                target_z=self._target_z,
+                is_3d=True,
+            )
 
         active_xy = tuple((p[0], p[1]) for p in self._active_path_3d)
         return ExplorerCommand(

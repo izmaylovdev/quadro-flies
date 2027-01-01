@@ -14,6 +14,7 @@ import numpy as np
 import pybullet as p
 from gym_pybullet_drones.utils.utils import sync
 
+from quadro_flies.control.battery import BatteryConfig, BatteryMonitor
 from quadro_flies.control.mission_controller import (
     MissionConfig,
     MissionController,
@@ -21,6 +22,7 @@ from quadro_flies.control.mission_controller import (
     MissionType,
 )
 from quadro_flies.envs.room_aviary import ArucoMarkerSpec, RoomAviary, RoomConfig
+from quadro_flies.mapping.ekf import DroneStateEKF, EKFConfig
 from quadro_flies.mapping.map_bundle import NamedWaypoint, SlamMapBundle
 from quadro_flies.mapping.occupancy_grid import OccupancyGrid, yaw_from_quaternion
 from quadro_flies.mapping.pose_graph import Pose2D, wrap_angle
@@ -30,10 +32,15 @@ from quadro_flies.mapping.slam_metrics import (
     SlamDriftMetrics,
     compute_slam_drift_metrics,
 )
-from quadro_flies.mapping.visual_odometry import VOConfig
+from quadro_flies.mapping.visual_odometry import (
+    VOConfig,
+    _euler_to_quat_xyzw,
+    _euler_to_rot_matrix,
+)
 from quadro_flies.mapping.voxel_grid import VoxelGrid
+from quadro_flies.sensors.noise_models import SensorNoiseConfig, SensorNoiseModel
 from quadro_flies.sensors.pov_camera import CameraConfig, DronePOVCamera
-from quadro_flies.sim.explore_demo import make_room_config
+from quadro_flies.sim.explore_demo import make_dynamic_obstacles, make_room_config
 from quadro_flies.sim.pov_demo import (
     INNER_PID_FREQ,
     PID_SUBSTEPS,
@@ -108,6 +115,9 @@ class MissionResult:
     drift_metrics: SlamDriftMetrics | None
     report_json_path: Path | None
     mission_map_png_path: Path | None
+    battery_remaining_pct: float = 100.0
+    low_battery_rth_triggered: bool = False
+    ekf_enabled: bool = False
 
 
 def _draw_map_overlays(
@@ -243,6 +253,10 @@ def render_mission_dashboard(
     pose_source: str,
     ahead_depth_m: float,
     panel_height: int = 480,
+    dynamic_obstacles: Sequence[tuple[float, float]] = (),
+    battery_pct: float | None = None,
+    battery_voltage_v: float | None = None,
+    low_battery_triggered: bool = False,
 ) -> np.ndarray:
     """Compose side-by-side mission dashboard: POV + ArUco | Saved Map."""
     left_raw = render_flow_overlay(
@@ -265,11 +279,13 @@ def render_mission_dashboard(
             planned_path_3d=planned_path_3d,
             home_pos=home_xy,
             size_px=panel_height,
+            dynamic_obstacles=dynamic_obstacles,
         )
     else:
         base_right = bundle.grid.render_map(
             home_pos=home_xy,
             size_px=panel_height,
+            dynamic_obstacles=dynamic_obstacles,
         )
 
     right = _draw_map_overlays(
@@ -298,6 +314,9 @@ def render_mission_dashboard(
         f"State: {state_label} | Loc: {loc_txt} | WP: {wp_txt} | "
         f"Ahead: {ahead_depth_m:4.2f}m | Targets: {len(found_targets)}"
     )
+    if battery_pct is not None and battery_voltage_v is not None:
+        bat_badge = " LOW-BAT" if low_battery_triggered else ""
+        header_txt += f" | BAT: {battery_pct:3.0f}% ({battery_voltage_v:.2f}V){bat_badge}"
     cv2.putText(
         header,
         header_txt,
@@ -371,11 +390,27 @@ def run_mission_demo(
     wait_on_finish: bool = True,
     relocalizer_config: RelocalizerConfig | None = None,
     min_target_confirmations: int = 2,
+    sensor_noise: str | SensorNoiseConfig = "none",
+    enable_ekf: bool | None = None,
+    battery_hover_sec: float = 240.0,
+    dynamic_obstacles: bool = False,
 ) -> MissionResult:
     """Load a saved :class:`SlamMapBundle` and execute an autonomous mission."""
     m_type = MissionType(mission_type)
     if pose_source not in ("slam", "gt"):
         raise ValueError(f"Unknown pose_source {pose_source!r}; expected 'slam' or 'gt'.")
+
+    noise_cfg = (
+        sensor_noise
+        if isinstance(sensor_noise, SensorNoiseConfig)
+        else SensorNoiseConfig.from_preset(sensor_noise)
+    )
+    noise_model = SensorNoiseModel(noise_cfg)
+    use_ekf = (
+        (not noise_model.is_clean) if enable_ekf is None else bool(enable_ekf)
+    ) and pose_source == "slam"
+    ekf: DroneStateEKF | None = DroneStateEKF(EKFConfig()) if use_ekf else None
+    battery = BatteryMonitor(BatteryConfig(nominal_hover_sec=float(battery_hover_sec)))
 
     bundle = SlamMapBundle.load(map_bundle_dir)
     speed_scale = float(np.clip(speed_scale, 0.1, 1.0))
@@ -435,6 +470,7 @@ def run_mission_demo(
         home_pad_radius=base_room.home_pad_radius,
         obstacles=base_room.obstacles,
         aruco_markers=aruco_markers,
+        dynamic_obstacles=make_dynamic_obstacles(bundle.layout) if dynamic_obstacles else (),
     )
 
     cam_cfg = CameraConfig(width=width, height=height, stabilize_horizon=True)
@@ -463,6 +499,7 @@ def run_mission_demo(
             robot_radius_z_m=0.30,
             enable_return_to_home=enable_rth,
             stop_on_find=(m_type == MissionType.SEARCH),
+            enable_dynamic_avoidance=dynamic_obstacles,
         )
     )
 
@@ -500,13 +537,22 @@ def run_mission_demo(
         flow_detector.reset()
         aruco_detector.reset()
         relocalizer.reset()
+        noise_model.reset()
+        battery.reset()
         state = env._getDroneStateVector(0)
         init_gt_pos = state[0:3].copy()
         init_gt_yaw = yaw_from_quaternion(state[3:7])
         last_gt_pos = init_gt_pos.copy()
-        prev_gt_yaw = init_gt_yaw
+        prev_gt_yaw: float | None = None
+        prev_gt_vel: np.ndarray | None = None
+        last_bat_pct = 100.0
+        last_bat_v = battery.config.cell_v_full
+        low_bat_triggered = False
+        low_bat_rth_sent = False
         if slam is not None and not need_reloc:
             slam.reset(initial_pos=init_gt_pos, initial_yaw=init_gt_yaw)
+        if ekf is not None and not need_reloc:
+            ekf.reset(initial_pos=init_gt_pos, initial_yaw=init_gt_yaw)
         controller.reset(
             waypoints=selected_wps,
             home_xyz=bundle.home_xyz,
@@ -533,18 +579,29 @@ def run_mission_demo(
             state = env._getDroneStateVector(0)
             gt_pos = state[0:3]
             gt_quat = state[3:7]
+            gt_vel = state[10:13]
             gt_yaw = yaw_from_quaternion(gt_quat)
             last_gt_pos = gt_pos.copy()
-            imu_dyaw = 0.0 if vision_step == 0 else wrap_angle(gt_yaw - prev_gt_yaw)
-            prev_gt_yaw = gt_yaw
 
-            frame = camera.capture(
+            raw_frame = camera.capture(
                 physics_client_id=env.CLIENT,
                 drone_pos=gt_pos,
                 drone_quat=gt_quat,
                 timestamp_sec=now_sec,
                 use_hardware_opengl=False,
             )
+            frame = noise_model.corrupt_frame(raw_frame)
+            imu_baro = noise_model.sample_imu_baro(
+                gt_vel_world=gt_vel,
+                gt_yaw=gt_yaw,
+                gt_z=float(gt_pos[2]),
+                dt=vision_dt,
+                prev_gt_vel_world=prev_gt_vel,
+                prev_gt_yaw=prev_gt_yaw,
+            )
+            imu_dyaw = imu_baro.delta_yaw_rad
+            prev_gt_yaw = gt_yaw
+            prev_gt_vel = gt_vel.copy()
 
             # Localization step: kidnapped relocalization vs VO + periodic map anchor.
             if need_reloc and not relocalized:
@@ -554,7 +611,7 @@ def run_mission_demo(
                     rgb=frame.rgb,
                     depth_m=frame.depth_m,
                     intrinsics=frame.intrinsics,
-                    baro_z=float(gt_pos[2]),
+                    baro_z=imu_baro.baro_z_m,
                     imu_delta_yaw=imu_dyaw,
                     timestamp_sec=now_sec,
                     run_matching=run_match,
@@ -563,7 +620,7 @@ def run_mission_demo(
                     relocalized = True
                     reloc_time_sec = now_sec
                     rec_pos = np.array(
-                        [rel_res.pose.x, rel_res.pose.y, float(gt_pos[2])],
+                        [rel_res.pose.x, rel_res.pose.y, imu_baro.baro_z_m],
                         dtype=np.float64,
                     )
                     rec_yaw = rel_res.pose.yaw
@@ -579,7 +636,7 @@ def run_mission_demo(
                             depth_m=frame.depth_m,
                             intrinsics=frame.intrinsics,
                             imu_delta_yaw=0.0,
-                            baro_z=float(gt_pos[2]),
+                            baro_z=imu_baro.baro_z_m,
                             timestamp_sec=now_sec,
                             pitch_deg=camera.config.pitch_deg,
                         )
@@ -587,6 +644,8 @@ def run_mission_demo(
                         est_yaw = slam_res.drone_yaw
                         est_cam_pos = slam_res.camera_pos
                         est_cam_quat = slam_res.camera_quat
+                        if ekf is not None:
+                            ekf.reset(initial_pos=est_pos, initial_yaw=est_yaw)
                     else:
                         est_pos = rec_pos
                         est_yaw = rec_yaw
@@ -596,30 +655,67 @@ def run_mission_demo(
                     last_est_yaw = est_yaw
                     controller.notify_relocalized(est_yaw)
                 else:
-                    est_pos = np.array([0.0, 0.0, float(gt_pos[2])], dtype=np.float64)
+                    est_pos = np.array([0.0, 0.0, imu_baro.baro_z_m], dtype=np.float64)
                     est_yaw = reloc_local_yaw
                     est_cam_pos = frame.camera_pos
                     est_cam_quat = frame.camera_quat
             elif slam is not None:
+                if ekf is not None:
+                    ekf.predict(imu_baro.accel_body_m_s2, imu_baro.gyro_z_rad_s, vision_dt)
+                    ekf.update_barometer(imu_baro.baro_z_m)
+                    dyaw_slam = (
+                        0.0
+                        if vision_step == 0
+                        else (imu_baro.gyro_z_rad_s - ekf.state.gyro_bias_z) * vision_dt
+                    )
+                    baro_slam = imu_baro.baro_z_m
+                else:
+                    dyaw_slam = imu_dyaw
+                    baro_slam = imu_baro.baro_z_m
+
                 slam_res = slam.step(
                     rgb=frame.rgb,
                     depth_m=frame.depth_m,
                     intrinsics=frame.intrinsics,
-                    imu_delta_yaw=imu_dyaw,
-                    baro_z=float(gt_pos[2]),
+                    imu_delta_yaw=dyaw_slam,
+                    baro_z=baro_slam,
                     timestamp_sec=now_sec,
                     pitch_deg=camera.config.pitch_deg,
                 )
-                est_pos = slam_res.drone_pos
-                est_yaw = slam_res.drone_yaw
-                est_cam_pos = slam_res.camera_pos
-                est_cam_quat = slam_res.camera_quat
+                if ekf is not None:
+                    if slam_res.vo_estimate.visual_yaw is not None:
+                        ekf.update_vo_pose(
+                            slam_res.vo_estimate.drone_pos,
+                            slam_res.vo_estimate.visual_yaw,
+                            used_fallback=slam_res.vo_estimate.used_fallback,
+                            inliers=slam_res.vo_estimate.num_inliers,
+                            include_z=False,
+                        )
+                    else:
+                        ekf.update_vo_position(
+                            slam_res.vo_estimate.drone_pos,
+                            used_fallback=slam_res.vo_estimate.used_fallback,
+                            inliers=slam_res.vo_estimate.num_inliers,
+                            include_z=False,
+                        )
+                    est_pos = ekf.state.pos
+                    est_yaw = ekf.state.yaw
+                    r_wb_e = _euler_to_rot_matrix(0.0, 0.0, est_yaw)
+                    est_cam_pos = est_pos + r_wb_e @ np.array(
+                        cam_cfg.offset_body, dtype=np.float64
+                    )
+                    est_cam_quat = _euler_to_quat_xyzw(0.0, 0.0, est_yaw)
+                else:
+                    est_pos = slam_res.drone_pos
+                    est_yaw = slam_res.drone_yaw
+                    est_cam_pos = slam_res.camera_pos
+                    est_cam_quat = slam_res.camera_quat
                 if vision_step % 12 == 0:
                     anchor = relocalizer.try_map_anchor(
                         rgb=frame.rgb,
                         depth_m=frame.depth_m,
                         intrinsics=frame.intrinsics,
-                        baro_z=float(gt_pos[2]),
+                        baro_z=baro_slam,
                         current_pose=Pose2D(float(est_pos[0]), float(est_pos[1]), float(est_yaw)),
                         timestamp_sec=now_sec,
                     )
@@ -633,8 +729,13 @@ def run_mission_demo(
                             + alpha_yaw * wrap_angle(anchor.pose.yaw - float(est_yaw))
                         )
                         slam.vo.apply_pose_correction(bx, by, byaw)
-                        est_pos = np.array([bx, by, float(gt_pos[2])], dtype=np.float64)
-                        est_yaw = byaw
+                        if ekf is not None:
+                            ekf.update_loop_closure(bx, by, byaw)
+                            est_pos = ekf.state.pos
+                            est_yaw = ekf.state.yaw
+                        else:
+                            est_pos = np.array([bx, by, float(est_pos[2])], dtype=np.float64)
+                            est_yaw = byaw
                 last_est_pos = est_pos.copy()
                 last_est_yaw = est_yaw
             else:
@@ -692,6 +793,11 @@ def run_mission_demo(
             else:
                 display_flow = 0.35 * flow_est.flow_xy + 0.65 * display_flow
 
+            prox_ring = (
+                env.read_proximity_ring(max_range_m=2.0)
+                if env.dynamic_obstacle_ids
+                else None
+            )
             cmd = controller.step(
                 frame=frame,
                 drone_pos=est_pos,
@@ -699,6 +805,7 @@ def run_mission_demo(
                 grid=grid,
                 dt=vision_dt,
                 voxel_grid=voxel_grid,
+                proximity_ring_m=prox_ring,
             )
             if cmd.capture_photo_tag and photos_dir is not None:
                 p_path = photos_dir / f"{cmd.capture_photo_tag}.png"
@@ -727,6 +834,24 @@ def run_mission_demo(
             last_state = cmd.state
             if cmd.state == MissionState.COMPLETE:
                 completed = True
+
+            if battery.enabled:
+                direct_d = math.hypot(
+                    float(est_pos[0]) - float(bundle.home_xyz[0]),
+                    float(est_pos[1]) - float(bundle.home_xyz[1]),
+                )
+                bat_state = battery.step(
+                    vel_world=gt_vel,
+                    dt=vision_dt,
+                    return_path_length_m=1.25 * direct_d,
+                    is_docked=bool(controller.docked_home),
+                )
+                last_bat_pct = bat_state.remaining_pct
+                last_bat_v = bat_state.voltage_v
+                low_bat_triggered = bat_state.low_battery_triggered
+                if bat_state.should_return_home and not low_bat_rth_sent and enable_rth:
+                    controller.command_return_home()
+                    low_bat_rth_sent = True
 
             terminated, truncated = step_pid_substeps(env, action, PID_SUBSTEPS)
             in_collision = env._has_collision()
@@ -759,8 +884,14 @@ def run_mission_demo(
                     gt_drone_pos=gt_pos,
                     localized=relocalized,
                     mission_type=m_type,
-                    pose_source=pose_source,
+                    pose_source=(f"{pose_source}+EKF" if ekf is not None else pose_source),
                     ahead_depth_m=cmd.min_depth_ahead_m,
+                    dynamic_obstacles=[
+                        (pos[0], pos[1]) for _, pos in env.get_dynamic_obstacle_positions()
+                    ],
+                    battery_pct=(last_bat_pct if battery.enabled else None),
+                    battery_voltage_v=(last_bat_v if battery.enabled else None),
+                    low_battery_triggered=low_bat_triggered,
                 )
                 cv2.imshow(MISSION_WINDOW_NAME, cv2.cvtColor(dash, cv2.COLOR_RGB2BGR))
                 key = cv2.waitKey(1) & 0xFF
@@ -880,4 +1011,7 @@ def run_mission_demo(
         drift_metrics=drift_metrics,
         report_json_path=report_json_path,
         mission_map_png_path=mission_map_png_path,
+        battery_remaining_pct=last_bat_pct,
+        low_battery_rth_triggered=low_bat_triggered,
+        ekf_enabled=(ekf is not None),
     )

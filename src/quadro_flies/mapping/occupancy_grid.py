@@ -28,6 +28,8 @@ class OccupancyGridConfig:
     max_range_m: float = 4.5
     hit_log_odds: float = 0.85
     miss_log_odds: float = -0.35
+    enable_dynamic_clearing: bool = False
+    dynamic_clear_log_odds: float = -1.10
     log_odds_min: float = -4.0
     log_odds_max: float = 4.0
     free_threshold: float = 0.35
@@ -149,7 +151,9 @@ class OccupancyGrid:
         cam_y = float(eff_pos[1])
         gx0, gy0 = self.world_to_cell(cam_x, cam_y)
         if cfg.enable_25d:
-            valid_elev = (depths >= cfg.min_range_m) & (depths < cfg.max_range_m)
+            valid_elev = (
+                np.isfinite(depths) & (depths >= cfg.min_range_m) & (depths < cfg.max_range_m)
+            )
             if np.any(valid_elev):
                 pts_v = pts_world[valid_elev]
                 self._update_elevation_world(pts_v[:, 0], pts_v[:, 1], pts_v[:, 2])
@@ -161,13 +165,17 @@ class OccupancyGrid:
         lo_max = float(cfg.log_odds_max)
         hit_inc = float(cfg.hit_log_odds)
         miss_inc = float(cfg.miss_log_odds)
+        dyn_clear_inc = min(miss_inc, float(cfg.dynamic_clear_log_odds))
 
         num_cols = pts_world.shape[1]
         for j in range(num_cols):
             col_pts = pts_world[:, j, :]
             col_d = depths[:, j]
-            in_band = (col_pts[:, 2] >= z_min) & (col_pts[:, 2] <= z_max) & (
-                col_d >= cfg.min_range_m
+            in_band = (
+                np.isfinite(col_d)
+                & (col_pts[:, 2] >= z_min)
+                & (col_pts[:, 2] <= z_max)
+                & (col_d >= cfg.min_range_m)
             )
             if not np.any(in_band):
                 continue
@@ -199,8 +207,22 @@ class OccupancyGrid:
 
             for cx, cy in cells[:-1]:
                 if 0 <= cx < self.nx and 0 <= cy < self.ny:
-                    val = float(self.log_odds[cy, cx]) + miss_inc
-                    self.log_odds[cy, cx] = max(lo_min, min(lo_max, val))
+                    cur_lo = float(self.log_odds[cy, cx])
+                    if cfg.enable_dynamic_clearing and cur_lo > 0.0:
+                        step_inc = dyn_clear_inc
+                    else:
+                        step_inc = miss_inc
+                    new_lo = max(lo_min, min(lo_max, cur_lo + step_inc))
+                    self.log_odds[cy, cx] = new_lo
+                    if (
+                        cfg.enable_dynamic_clearing
+                        and cfg.enable_25d
+                        and new_lo < 0.0
+                        and math.isfinite(float(self.max_height_m[cy, cx]))
+                        and float(self.max_height_m[cy, cx]) >= float(cfg.max_flyover_height_m)
+                    ):
+                        self.max_height_m[cy, cx] = np.float32(0.0)
+                        self.height_hits[cy, cx] = 0
 
             ex, ey = cells[-1]
             if 0 <= ex < self.nx and 0 <= ey < self.ny:
@@ -299,6 +321,7 @@ class OccupancyGrid:
         lo_max = float(cfg.log_odds_max)
         hit_inc = float(cfg.hit_log_odds) * float(weight)
         miss_inc = float(cfg.miss_log_odds) * float(weight)
+        dyn_clear_inc = min(miss_inc, float(cfg.dynamic_clear_log_odds) * float(weight))
 
         cos_y = math.cos(drone_yaw)
         sin_y = math.sin(drone_yaw)
@@ -318,8 +341,22 @@ class OccupancyGrid:
                 continue
             for cx, cy in cells[:-1]:
                 if 0 <= cx < self.nx and 0 <= cy < self.ny:
-                    val = float(self.log_odds[cy, cx]) + miss_inc
-                    self.log_odds[cy, cx] = max(lo_min, min(lo_max, val))
+                    cur_lo = float(self.log_odds[cy, cx])
+                    if cfg.enable_dynamic_clearing and cur_lo > 0.0:
+                        step_inc = dyn_clear_inc
+                    else:
+                        step_inc = miss_inc
+                    new_lo = max(lo_min, min(lo_max, cur_lo + step_inc))
+                    self.log_odds[cy, cx] = new_lo
+                    if (
+                        cfg.enable_dynamic_clearing
+                        and cfg.enable_25d
+                        and new_lo < 0.0
+                        and math.isfinite(float(self.max_height_m[cy, cx]))
+                        and float(self.max_height_m[cy, cx]) >= float(cfg.max_flyover_height_m)
+                    ):
+                        self.max_height_m[cy, cx] = np.float32(0.0)
+                        self.height_hits[cy, cx] = 0
             ex, ey = cells[-1]
             if 0 <= ex < self.nx and 0 <= ey < self.ny:
                 delta = hit_inc if bool(hits[idx]) else miss_inc
@@ -704,6 +741,7 @@ class OccupancyGrid:
         gt_drone_pos: np.ndarray | None = None,
         loop_closure_segments: Sequence[tuple[tuple[float, float], tuple[float, float]]] = (),
         home_pos: tuple[float, float] | None = None,
+        dynamic_obstacles: Sequence[tuple[float, float]] = (),
     ) -> np.ndarray:
         """Render a top-down RGB visualization of the occupancy grid (+Y up)."""
         cls = self.classification()
@@ -812,6 +850,16 @@ class OccupancyGrid:
             )
             cv2.circle(canvas, fp, 4, (20, 195, 220), -1, cv2.LINE_AA)
             cv2.circle(canvas, fp, 5, (20, 80, 100), 1, cv2.LINE_AA)
+
+        # Dynamic obstacle ground-truth markers (magenta squares).
+        for ox, oy in dynamic_obstacles:
+            op = self._world_to_canvas(ox, oy, canvas_w, canvas_h)
+            cv2.rectangle(
+                canvas, (op[0] - 6, op[1] - 6), (op[0] + 6, op[1] + 6), (218, 70, 200), -1
+            )
+            cv2.rectangle(
+                canvas, (op[0] - 6, op[1] - 6), (op[0] + 6, op[1] + 6), (40, 20, 40), 1
+            )
 
         # Drone pose + translucent FOV cone.
         if drone_pos is not None:
@@ -946,7 +994,12 @@ def extract_horizontal_scan(
         col_pts = pts_body[:, j, :]
         col_d = sampled_depth[:, j]
         col_z_world = col_pts[:, 2] + float(drone_z)
-        in_band = (col_z_world >= z_min) & (col_z_world <= z_max) & (col_d >= cfg.min_range_m)
+        in_band = (
+            np.isfinite(col_d)
+            & (col_z_world >= z_min)
+            & (col_z_world <= z_max)
+            & (col_d >= cfg.min_range_m)
+        )
         if not np.any(in_band):
             continue
         hit_mask = in_band & (col_d < cfg.max_range_m)
@@ -1016,7 +1069,8 @@ def extract_elevation_points(
     world_z = pts_body[..., 2] + float(drone_z)
 
     mask = (
-        (sampled_depth >= cfg.min_range_m)
+        np.isfinite(sampled_depth)
+        & (sampled_depth >= cfg.min_range_m)
         & (sampled_depth < cfg.max_range_m)
         & (world_z >= cfg.floor_z_max_m)
         & (world_z <= cfg.ceiling_z_min_m)

@@ -9,7 +9,12 @@ from enum import Enum
 
 import numpy as np
 
-from quadro_flies.control.vacuum_explorer import _depth_sector_stats, _step_yaw, _wrap_angle
+from quadro_flies.control.vacuum_explorer import (
+    _apply_proximity_repulsion,
+    _depth_sector_stats,
+    _step_yaw,
+    _wrap_angle,
+)
 from quadro_flies.mapping.map_bundle import NamedWaypoint
 from quadro_flies.mapping.occupancy_grid import OccupancyGrid
 from quadro_flies.mapping.voxel_grid import VoxelGrid
@@ -50,6 +55,9 @@ class MissionConfig:
     robot_radius_z_m: float = 0.30
     safety_stop_m: float = 0.48
     safety_backup_m: float = 0.34
+    enable_dynamic_avoidance: bool = False
+    dynamic_avoid_m: float = 0.80
+    dynamic_closing_speed_m_s: float = 0.30
     waypoint_tol_m: float = 0.26
     z_waypoint_tol_m: float = 0.22
     enable_return_to_home: bool = True
@@ -115,6 +123,9 @@ class MissionController:
         self._dock_elapsed_sec = 0.0
         self.docked_home = False
         self.waypoints_visited: list[str] = []
+        self._prev_ahead_m: float | None = None
+        self._prev_yaw: float | None = None
+        self._dyn_close_streak: int = 0
 
     def reset(
         self,
@@ -148,9 +159,33 @@ class MissionController:
         self._dock_elapsed_sec = 0.0
         self.docked_home = False
         self.waypoints_visited = []
+        self._prev_ahead_m = None
+        self._prev_yaw = None
+        self._dyn_close_streak = 0
         self.state = (
             MissionState.RELOCALIZE if need_relocalization else MissionState.PLAN_WAYPOINT
         )
+
+    def command_return_home(self) -> None:
+        """Abort remaining waypoints and return to the home pad (e.g. low battery)."""
+        if self._returning_home or self.state in (
+            MissionState.RETURN_HOME,
+            MissionState.DOCKING,
+            MissionState.COMPLETE,
+            MissionState.FAILED,
+        ):
+            return
+        self._queue.clear()
+        self._active_wp = None
+        self._active_path = []
+        self._active_path_3d = []
+        if self.config.enable_return_to_home:
+            self._returning_home = True
+            self._progress_anchor = None
+            self._progress_time = self._time_sec
+            self.state = MissionState.RETURN_HOME
+        else:
+            self.state = MissionState.COMPLETE
 
     def notify_relocalized(self, recovered_yaw: float) -> None:
         """Transition out of ``RELOCALIZE`` once pose consensus locks."""
@@ -336,6 +371,7 @@ class MissionController:
         grid: OccupancyGrid,
         dt: float,
         voxel_grid: VoxelGrid | None = None,
+        proximity_ring_m: tuple[float, float, float, float] | None = None,
     ) -> MissionCommand:
         """Compute one outer-loop mission velocity command and yaw setpoint."""
         cfg = self.config
@@ -345,14 +381,48 @@ class MissionController:
         pos_xy = (float(pos[0]), float(pos[1]))
         pos_xyz = (float(pos[0]), float(pos[1]), float(pos[2]))
         ahead_m, left_m, right_m = _depth_sector_stats(frame.depth_m)
+        yaw_rate = (
+            0.0 if self._prev_yaw is None else abs(_wrap_angle(drone_yaw - self._prev_yaw)) / dt
+        )
+        closing_v = 0.0 if self._prev_ahead_m is None else (self._prev_ahead_m - ahead_m) / dt
+        is_continuous_close = (
+            self._prev_ahead_m is not None
+            and yaw_rate < 0.35
+            and ahead_m < cfg.dynamic_avoid_m
+            and self._prev_ahead_m < (cfg.dynamic_avoid_m + 0.35)
+            and cfg.dynamic_closing_speed_m_s < closing_v < 2.5
+        )
+        self._dyn_close_streak = (self._dyn_close_streak + 1) if is_continuous_close else 0
+        self._prev_ahead_m = ahead_m
+        self._prev_yaw = drone_yaw
         max_yaw_step = cfg.yaw_rate_rad_s * dt
         use_3d = voxel_grid is not None
         capture_tag: str | None = None
 
+        target_xy: tuple[float, float] | None = (
+            self._active_path[0]
+            if self._active_path
+            else (
+                (self._home_xyz[0], self._home_xyz[1])
+                if self.state == MissionState.RETURN_HOME
+                else None
+            )
+        )
+        turning_in_place = False
+        if (
+            self.state == MissionState.RETURN_HOME
+            and target_xy is not None
+            and math.hypot(target_xy[0] - pos_xy[0], target_xy[1] - pos_xy[1]) > 0.08
+        ):
+            des_yaw = math.atan2(target_xy[1] - pos_xy[1], target_xy[0] - pos_xy[0])
+            turning_in_place = abs(_wrap_angle(des_yaw - drone_yaw)) > 0.60
+        static_thresh = 0.22 if turning_in_place else cfg.safety_stop_m
+        close_static = ahead_m < static_thresh
+        close_dynamic = cfg.enable_dynamic_avoidance and (self._dyn_close_streak >= 2)
         if (
             self.state
             in (MissionState.NAVIGATE_WAYPOINT, MissionState.RETURN_HOME)
-            and ahead_m < cfg.safety_stop_m
+            and (close_static or close_dynamic)
         ):
             self.state = MissionState.AVOID_RECOVERY
             self._recovery_timer = 0.65
@@ -391,12 +461,26 @@ class MissionController:
             self._target_yaw = _wrap_angle(
                 self._target_yaw + self._recovery_turn_dir * max_yaw_step
             )
-            vx = 0.0
-            vy = 0.0
-            if ahead_m < cfg.safety_backup_m:
-                back_speed = 0.25 * cfg.cruise_speed_scale
-                vx = -back_speed * math.cos(drone_yaw)
-                vy = -back_speed * math.sin(drone_yaw)
+            if cfg.enable_dynamic_avoidance:
+                if ahead_m < cfg.dynamic_avoid_m:
+                    side_angle = drone_yaw + self._recovery_turn_dir * (math.pi * 0.5)
+                    side_speed = 0.30 * cfg.cruise_speed_scale
+                    vx = side_speed * math.cos(side_angle)
+                    vy = side_speed * math.sin(side_angle)
+                else:
+                    vx = 0.0
+                    vy = 0.0
+                if ahead_m < max(cfg.safety_backup_m, cfg.safety_stop_m):
+                    back_speed = 0.25 * cfg.cruise_speed_scale
+                    vx -= back_speed * math.cos(drone_yaw)
+                    vy -= back_speed * math.sin(drone_yaw)
+            else:
+                vx = 0.0
+                vy = 0.0
+                if ahead_m < cfg.safety_backup_m:
+                    back_speed = 0.25 * cfg.cruise_speed_scale
+                    vx = -back_speed * math.cos(drone_yaw)
+                    vy = -back_speed * math.sin(drone_yaw)
             action = self._velocity_action(vx, vy, float(pos[2]), is_3d=use_3d)
             if self._recovery_timer <= 0.0 and ahead_m >= cfg.safety_stop_m:
                 if self._returning_home:
@@ -583,6 +667,16 @@ class MissionController:
             hold_z = cfg.dock_z_m if self.docked_home else cfg.cruise_z_m
             self._target_z = float(hold_z)
             action = self._velocity_action(0.0, 0.0, float(pos[2]), target_z=hold_z, is_3d=use_3d)
+
+        if self.state not in (MissionState.DOCKING, MissionState.COMPLETE, MissionState.FAILED):
+            action = _apply_proximity_repulsion(
+                action=action,
+                drone_yaw=drone_yaw,
+                proximity_ring_m=proximity_ring_m,
+                cur_z=float(pos[2]),
+                target_z=self._target_z,
+                is_3d=use_3d,
+            )
 
         return MissionCommand(
             action=action,

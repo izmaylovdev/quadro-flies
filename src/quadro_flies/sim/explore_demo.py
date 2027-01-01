@@ -13,13 +13,20 @@ import numpy as np
 import pybullet as p
 from gym_pybullet_drones.utils.utils import sync
 
+from quadro_flies.control.battery import BatteryConfig, BatteryMonitor
 from quadro_flies.control.vacuum_explorer import (
     ExplorerConfig,
     ExplorerState,
     VacuumExplorer,
 )
-from quadro_flies.envs.room_aviary import ObstacleBox, RoomAviary, RoomConfig
+from quadro_flies.envs.room_aviary import (
+    DynamicObstacleSpec,
+    ObstacleBox,
+    RoomAviary,
+    RoomConfig,
+)
 from quadro_flies.mapping.colmap_export import ColmapExportConfig, ColmapExporter
+from quadro_flies.mapping.ekf import DroneStateEKF, EKFConfig
 from quadro_flies.mapping.map_bundle import (
     DEFAULT_LAYOUT_WAYPOINTS,
     NamedWaypoint,
@@ -40,12 +47,17 @@ from quadro_flies.mapping.slam_metrics import (
     compute_slam_drift_metrics,
     render_slam_drift_plot,
 )
-from quadro_flies.mapping.visual_odometry import VOConfig
+from quadro_flies.mapping.visual_odometry import (
+    VOConfig,
+    _euler_to_quat_xyzw,
+    _euler_to_rot_matrix,
+)
 from quadro_flies.mapping.voxel_grid import (
     FrontierCluster3D,
     VoxelGrid,
     VoxelGridConfig,
 )
+from quadro_flies.sensors.noise_models import SensorNoiseConfig, SensorNoiseModel
 from quadro_flies.sensors.pov_camera import CameraConfig, DronePOVCamera
 from quadro_flies.sim.pov_demo import (
     INNER_PID_FREQ,
@@ -92,10 +104,69 @@ class ExploreResult:
     voxel_ply_path: Path | None = None
     voxel_iso_png_path: Path | None = None
     bundle_dir: Path | None = None
+    battery_remaining_pct: float = 100.0
+    low_battery_rth_triggered: bool = False
+    ekf_enabled: bool = False
+    ekf_final_gyro_bias_deg_s: float = 0.0
 
 
-def make_room_config(layout: str, episode_len_sec: float) -> RoomConfig:
+def make_dynamic_obstacles(layout: str) -> tuple[DynamicObstacleSpec, ...]:
+    """Return obstacle-free kinematic patrol specs for the requested room preset."""
+    if layout == "default":
+        return (
+            DynamicObstacleSpec(
+                name="walker",
+                waypoints=((0.10, -1.55, 0.80), (0.10, 1.55, 0.80)),
+                half_extents=(0.14, 0.14, 0.80),
+                speed_m_s=0.38,
+            ),
+        )
+    if layout == "apartment":
+        return (
+            DynamicObstacleSpec(
+                name="hallway_walker",
+                waypoints=((0.60, -1.45, 0.80), (0.60, 1.45, 0.80)),
+                half_extents=(0.14, 0.14, 0.80),
+                speed_m_s=0.40,
+            ),
+        )
+    if layout == "furniture":
+        return (
+            DynamicObstacleSpec(
+                name="west_walker",
+                waypoints=((-0.95, -1.45, 0.80), (-0.95, 1.45, 0.80)),
+                half_extents=(0.14, 0.14, 0.80),
+                speed_m_s=0.38,
+            ),
+        )
+    if layout == "cluttered":
+        return (
+            DynamicObstacleSpec(
+                name="corridor_walker",
+                waypoints=((0.28, -1.45, 0.80), (0.28, 1.45, 0.80)),
+                half_extents=(0.14, 0.14, 0.80),
+                speed_m_s=0.38,
+            ),
+        )
+    if layout == "multilevel":
+        return (
+            DynamicObstacleSpec(
+                name="west_walker",
+                waypoints=((-0.80, -1.35, 0.80), (-0.80, 1.35, 0.80)),
+                half_extents=(0.14, 0.14, 0.80),
+                speed_m_s=0.38,
+            ),
+        )
+    return ()
+
+
+def make_room_config(
+    layout: str,
+    episode_len_sec: float,
+    dynamic_obstacles: bool = False,
+) -> RoomConfig:
     """Build a preset :class:`RoomConfig` for autonomous SLAM exploration."""
+    dyn_obs = make_dynamic_obstacles(layout) if dynamic_obstacles else ()
     if layout == "default":
         return RoomConfig(
             start_xyz=(-1.2, 0.0, 1.0),
@@ -105,6 +176,7 @@ def make_room_config(layout: str, episode_len_sec: float) -> RoomConfig:
             include_walls=True,
             enable_textures=True,
             show_home_pad=True,
+            dynamic_obstacles=dyn_obs,
         )
     if layout == "cluttered":
         return RoomConfig(
@@ -121,6 +193,7 @@ def make_room_config(layout: str, episode_len_sec: float) -> RoomConfig:
                 ObstacleBox(position=(-0.9, 1.1, 1.0), half_extents=(0.18, 0.18, 1.0)),
                 ObstacleBox(position=(1.2, 1.1, 1.0), half_extents=(0.20, 0.20, 1.0)),
             ),
+            dynamic_obstacles=dyn_obs,
         )
     if layout == "furniture":
         return RoomConfig(
@@ -140,6 +213,7 @@ def make_room_config(layout: str, episode_len_sec: float) -> RoomConfig:
                 # Medium desk (0.88 m) in the East half requiring automatic altitude climb.
                 ObstacleBox(position=(1.25, 0.10, 0.44), half_extents=(0.35, 0.55, 0.44)),
             ),
+            dynamic_obstacles=dyn_obs,
         )
     if layout == "apartment":
         return RoomConfig(
@@ -164,6 +238,7 @@ def make_room_config(layout: str, episode_len_sec: float) -> RoomConfig:
                 ObstacleBox(position=(2.35, -1.35, 0.30), half_extents=(0.55, 0.45, 0.30)),
                 ObstacleBox(position=(2.40, 1.45, 0.42), half_extents=(0.45, 0.35, 0.42)),
             ),
+            dynamic_obstacles=dyn_obs,
         )
     if layout == "multilevel":
         return RoomConfig(
@@ -194,6 +269,7 @@ def make_room_config(layout: str, episode_len_sec: float) -> RoomConfig:
                 # East low workbench (0.60 m).
                 ObstacleBox(position=(1.50, -1.25, 0.30), half_extents=(0.40, 0.35, 0.30)),
             ),
+            dynamic_obstacles=dyn_obs,
         )
     raise ValueError(
         f"Unknown layout {layout!r}; expected 'default', 'cluttered', "
@@ -231,6 +307,10 @@ def render_explore_dashboard(
     voxel_grid: VoxelGrid | None = None,
     frontiers_3d: Sequence[FrontierCluster3D] = (),
     planned_path_3d: Sequence[tuple[float, float, float]] = (),
+    dynamic_obstacles: Sequence[tuple[float, float]] = (),
+    battery_pct: float | None = None,
+    battery_voltage_v: float | None = None,
+    low_battery_triggered: bool = False,
 ) -> np.ndarray:
     """Compose a side-by-side RGB dashboard: POV + Optical Flow | 2D/2.5D/3D SLAM Map."""
     left_raw = render_flow_overlay(
@@ -257,6 +337,7 @@ def render_explore_dashboard(
             gt_drone_pos=gt_drone_pos,
             loop_closure_segments=loop_closure_segments,
             home_pos=home_pos,
+            dynamic_obstacles=dynamic_obstacles,
         )
     else:
         right = grid.render_map(
@@ -272,6 +353,7 @@ def render_explore_dashboard(
             gt_drone_pos=gt_drone_pos,
             loop_closure_segments=loop_closure_segments,
             home_pos=home_pos,
+            dynamic_obstacles=dynamic_obstacles,
         )
 
     body = np.hstack([left, right])
@@ -289,6 +371,9 @@ def render_explore_dashboard(
         header_txt += f" | ATE: {ate_live_m:.3f}m | Loops: {loop_closures}"
     else:
         header_txt += f" | KF: {keyframes_exported}"
+    if battery_pct is not None and battery_voltage_v is not None:
+        bat_badge = " LOW-BAT" if low_battery_triggered else ""
+        header_txt += f" | BAT: {battery_pct:3.0f}% ({battery_voltage_v:.2f}V){bat_badge}"
     cv2.putText(
         header,
         header_txt,
@@ -341,16 +426,36 @@ def run_explore_demo(
     voxel_resolution_m: float = 0.10,
     save_voxel_ply: str | Path | None = None,
     save_bundle_dir: str | Path | None = None,
+    sensor_noise: str | SensorNoiseConfig = "none",
+    enable_ekf: bool | None = None,
+    battery_hover_sec: float = 240.0,
+    dynamic_obstacles: bool = False,
 ) -> ExploreResult:
     """Run autonomous frontier-based SLAM mapping with optional COLMAP export."""
     if pose_source not in ("slam", "vo", "gt"):
         raise ValueError(
             f"Unknown pose_source {pose_source!r}; expected 'slam', 'vo', or 'gt'."
         )
+    noise_cfg = (
+        sensor_noise
+        if isinstance(sensor_noise, SensorNoiseConfig)
+        else SensorNoiseConfig.from_preset(sensor_noise)
+    )
+    noise_model = SensorNoiseModel(noise_cfg)
+    use_ekf = (
+        (not noise_model.is_clean) if enable_ekf is None else bool(enable_ekf)
+    ) and pose_source in ("slam", "vo")
+    ekf: DroneStateEKF | None = DroneStateEKF(EKFConfig()) if use_ekf else None
+    battery = BatteryMonitor(BatteryConfig(nominal_hover_sec=float(battery_hover_sec)))
+
     use_3d = (layout == "multilevel") if enable_3d is None else bool(enable_3d)
     speed_scale = float(np.clip(speed_scale, 0.1, 1.0))
     episode_len_sec = 3600.0 if (gui and wait_on_finish) else max(60.0, duration_sec + 15.0)
-    room_cfg = make_room_config(layout=layout, episode_len_sec=episode_len_sec)
+    room_cfg = make_room_config(
+        layout=layout,
+        episode_len_sec=episode_len_sec,
+        dynamic_obstacles=dynamic_obstacles,
+    )
     cam_cfg = CameraConfig(
         width=width,
         height=height,
@@ -364,6 +469,8 @@ def run_explore_demo(
         y_bounds=(room_cfg.y_bounds[0] - 0.2, room_cfg.y_bounds[1] + 0.2),
         resolution_m=resolution_m,
         enable_25d=enable_25d,
+        enable_dynamic_clearing=dynamic_obstacles,
+        floor_z_max_m=(0.14 if noise_model.is_clean else 0.24),
     )
     grid = OccupancyGrid(config=grid_cfg)
 
@@ -377,6 +484,7 @@ def run_explore_demo(
             resolution_m=float(voxel_resolution_m),
             robot_radius_xy_m=0.26,
             robot_radius_z_m=0.30,
+            enable_dynamic_clearing=dynamic_obstacles,
         )
         voxel_grid = VoxelGrid(config=voxel_cfg)
 
@@ -389,6 +497,7 @@ def run_explore_demo(
         room_y_bounds=room_cfg.y_bounds,
         enable_return_to_home=enable_rth,
         target_coverage=(0.90 if use_3d else 0.97),
+        enable_dynamic_avoidance=dynamic_obstacles,
     )
     explorer = VacuumExplorer(config=explorer_cfg)
 
@@ -531,15 +640,25 @@ def run_explore_demo(
         grid.reset()
         if voxel_grid is not None:
             voxel_grid.reset()
+        noise_model.reset()
+        battery.reset()
         state = env._getDroneStateVector(0)
         init_gt_yaw = yaw_from_quaternion(state[3:7])
         init_gt_pos = state[0:3].copy()
         last_yaw = init_gt_yaw
         last_pos = init_gt_pos.copy()
         last_gt_pos = init_gt_pos.copy()
-        prev_gt_yaw = init_gt_yaw
+        prev_gt_yaw: float | None = None
+        prev_gt_vel: np.ndarray | None = None
+        last_bat_pct = 100.0
+        last_bat_v = battery.config.cell_v_full
+        low_bat_triggered = False
+        low_bat_rth_sent = False
+        est_home_dist = 0.0
         if slam is not None:
             slam.reset(initial_pos=init_gt_pos, initial_yaw=init_gt_yaw)
+        if ekf is not None:
+            ekf.reset(initial_pos=init_gt_pos, initial_yaw=init_gt_yaw)
         home_xy = (float(init_gt_pos[0]), float(init_gt_pos[1]))
         explorer.reset(initial_yaw=init_gt_yaw, home_xy=home_xy)
         env.set_target_yaw(init_gt_yaw)
@@ -583,39 +702,93 @@ def run_explore_demo(
             state = env._getDroneStateVector(0)
             gt_pos = state[0:3]
             gt_quat = state[3:7]
+            gt_vel = state[10:13]
             gt_yaw = yaw_from_quaternion(gt_quat)
             last_gt_pos = gt_pos.copy()
             max_flight_z = max(max_flight_z, float(gt_pos[2]))
             min_flight_z = min(min_flight_z, float(gt_pos[2]))
 
-            frame = camera.capture(
+            raw_frame = camera.capture(
                 physics_client_id=env.CLIENT,
                 drone_pos=gt_pos,
                 drone_quat=gt_quat,
                 timestamp_sec=vision_step * vision_dt,
                 use_hardware_opengl=False,
             )
+            frame = noise_model.corrupt_frame(raw_frame)
+            imu_baro = noise_model.sample_imu_baro(
+                gt_vel_world=gt_vel,
+                gt_yaw=gt_yaw,
+                gt_z=float(gt_pos[2]),
+                dt=vision_dt,
+                prev_gt_vel_world=prev_gt_vel,
+                prev_gt_yaw=prev_gt_yaw,
+                extra_gyro_drift_rad_s=imu_drift_rad_s,
+            )
+            prev_gt_yaw = gt_yaw
+            prev_gt_vel = gt_vel.copy()
 
             loop_closed_now = False
             if slam is not None:
-                imu_dyaw = (
-                    0.0
-                    if vision_step == 0
-                    else wrap_angle(gt_yaw - prev_gt_yaw) + imu_drift_rad_s * vision_dt
-                )
-                prev_gt_yaw = gt_yaw
+                if ekf is not None:
+                    ekf.predict(imu_baro.accel_body_m_s2, imu_baro.gyro_z_rad_s, vision_dt)
+                    ekf.update_barometer(imu_baro.baro_z_m)
+                    imu_dyaw_for_slam = (
+                        0.0
+                        if vision_step == 0
+                        else (imu_baro.gyro_z_rad_s - ekf.state.gyro_bias_z) * vision_dt
+                    )
+                    baro_z_for_slam = imu_baro.baro_z_m
+                else:
+                    imu_dyaw_for_slam = imu_baro.delta_yaw_rad
+                    baro_z_for_slam = imu_baro.baro_z_m
+
                 slam_res = slam.step(
                     rgb=frame.rgb,
                     depth_m=frame.depth_m,
                     intrinsics=frame.intrinsics,
-                    imu_delta_yaw=imu_dyaw,
-                    baro_z=float(gt_pos[2]),
+                    imu_delta_yaw=imu_dyaw_for_slam,
+                    baro_z=baro_z_for_slam,
                     timestamp_sec=vision_step * vision_dt,
                     pitch_deg=camera.config.pitch_deg,
                 )
-                est_pos = slam_res.drone_pos
-                est_yaw = slam_res.drone_yaw
                 loop_closed_now = slam_res.loop_closed
+                if ekf is not None:
+                    if loop_closed_now:
+                        ekf.update_loop_closure(
+                            float(slam_res.drone_pos[0]),
+                            float(slam_res.drone_pos[1]),
+                            float(slam_res.drone_yaw),
+                        )
+                    elif slam_res.vo_estimate.visual_yaw is not None:
+                        ekf.update_vo_pose(
+                            slam_res.vo_estimate.drone_pos,
+                            slam_res.vo_estimate.visual_yaw,
+                            used_fallback=slam_res.vo_estimate.used_fallback,
+                            inliers=slam_res.vo_estimate.num_inliers,
+                            include_z=False,
+                        )
+                    else:
+                        ekf.update_vo_position(
+                            slam_res.vo_estimate.drone_pos,
+                            used_fallback=slam_res.vo_estimate.used_fallback,
+                            inliers=slam_res.vo_estimate.num_inliers,
+                            include_z=False,
+                        )
+                    ekf_st = ekf.state
+                    est_pos = ekf_st.pos
+                    est_yaw = ekf_st.yaw
+                    r_wb_e = _euler_to_rot_matrix(0.0, 0.0, est_yaw)
+                    est_cam_pos = est_pos + r_wb_e @ np.array(
+                        cam_cfg.offset_body, dtype=np.float64
+                    )
+                    est_cam_quat = _euler_to_quat_xyzw(0.0, 0.0, est_yaw)
+                else:
+                    est_pos = slam_res.drone_pos
+                    est_yaw = slam_res.drone_yaw
+                    est_cam_pos = slam_res.camera_pos
+                    est_cam_quat = slam_res.camera_quat
+
                 if loop_closed_now:
                     grid.rebuild_from_keyframes(
                         slam.keyframes,
@@ -636,15 +809,15 @@ def run_explore_demo(
                     grid.update(
                         frame,
                         pitch_deg=camera.config.pitch_deg,
-                        camera_pos=slam_res.camera_pos,
-                        camera_quat=slam_res.camera_quat,
+                        camera_pos=est_cam_pos,
+                        camera_quat=est_cam_quat,
                     )
                     if voxel_grid is not None:
                         voxel_grid.update(
                             frame,
                             pitch_deg=camera.config.pitch_deg,
-                            camera_pos=slam_res.camera_pos,
-                            camera_quat=slam_res.camera_quat,
+                            camera_pos=est_cam_pos,
+                            camera_quat=est_cam_quat,
                         )
                 est_history.append((float(est_pos[0]), float(est_pos[1]), float(est_yaw)))
                 gt_history.append((float(gt_pos[0]), float(gt_pos[1]), float(gt_yaw)))
@@ -747,7 +920,8 @@ def run_explore_demo(
                     if voxel_grid is not None
                     else grid.coverage_ratio(room_cfg.x_bounds, room_cfg.y_bounds)
                 )
-                ahead_depth = float(np.percentile(frame.depth_m, 5))
+                d_fin = frame.depth_m[np.isfinite(frame.depth_m)]
+                ahead_depth = float(np.percentile(d_fin, 5)) if d_fin.size > 0 else 10.0
                 active_path = ()
                 frontiers = ()
                 active_path_3d = ()
@@ -763,6 +937,11 @@ def run_explore_demo(
                     cmd_label = spin_tag if cmd_label == "HOVER" else f"{cmd_label}+{spin_tag}"
                 state_label = f"{cmd_label} Yaw:{math.degrees(drone_yaw):+.0f}d"
             else:
+                prox_ring = (
+                    env.read_proximity_ring(max_range_m=2.0)
+                    if env.dynamic_obstacle_ids
+                    else None
+                )
                 cmd = explorer.step(
                     frame=frame,
                     drone_pos=drone_pos,
@@ -770,6 +949,7 @@ def run_explore_demo(
                     grid=grid,
                     dt=vision_dt,
                     voxel_grid=voxel_grid,
+                    proximity_ring_m=prox_ring,
                 )
                 if slam is not None:
                     # Rotate explorer command from estimated frame into physical frame.
@@ -794,6 +974,65 @@ def run_explore_demo(
                     completed = True
                 mode_label = "AUTO"
                 state_label = cmd.state.value
+
+            # Battery update & automatic Low-Battery Return-to-Home trigger.
+            if battery.enabled:
+                if vision_step % 15 == 0:
+                    direct_d = math.hypot(
+                        float(drone_pos[0]) - home_xy[0],
+                        float(drone_pos[1]) - home_xy[1],
+                    )
+                    if voxel_grid is not None:
+                        p_home3 = voxel_grid.plan_path_astar_3d(
+                            (float(drone_pos[0]), float(drone_pos[1]), float(drone_pos[2])),
+                            (home_xy[0], home_xy[1], float(explorer_cfg.cruise_z_m)),
+                            robot_radius_xy_m=explorer_cfg.robot_radius_m,
+                            robot_radius_z_m=explorer_cfg.robot_radius_z_m,
+                        )
+                        if p_home3 and len(p_home3) >= 2:
+                            est_home_dist = sum(
+                                math.sqrt(
+                                    (p_home3[i][0] - p_home3[i - 1][0]) ** 2
+                                    + (p_home3[i][1] - p_home3[i - 1][1]) ** 2
+                                    + (p_home3[i][2] - p_home3[i - 1][2]) ** 2
+                                )
+                                for i in range(1, len(p_home3))
+                            )
+                        else:
+                            est_home_dist = 1.25 * direct_d
+                    else:
+                        p_home = grid.plan_path_astar(
+                            (float(drone_pos[0]), float(drone_pos[1])),
+                            home_xy,
+                            robot_radius_m=explorer_cfg.robot_radius_m,
+                        )
+                        if p_home and len(p_home) >= 2:
+                            est_home_dist = sum(
+                                math.hypot(
+                                    p_home[i][0] - p_home[i - 1][0],
+                                    p_home[i][1] - p_home[i - 1][1],
+                                )
+                                for i in range(1, len(p_home))
+                            )
+                        else:
+                            est_home_dist = 1.25 * direct_d
+                bat_state = battery.step(
+                    vel_world=gt_vel,
+                    dt=vision_dt,
+                    return_path_length_m=est_home_dist,
+                    is_docked=bool(explorer.docked_home),
+                )
+                last_bat_pct = bat_state.remaining_pct
+                last_bat_v = bat_state.voltage_v
+                low_bat_triggered = bat_state.low_battery_triggered
+                if (
+                    bat_state.should_return_home
+                    and not low_bat_rth_sent
+                    and enable_rth
+                    and not manual_mode
+                ):
+                    explorer.command_return_home()
+                    low_bat_rth_sent = True
 
             terminated, truncated = step_pid_substeps(env, action, PID_SUBSTEPS)
             in_collision = env._has_collision()
@@ -829,7 +1068,9 @@ def run_explore_demo(
                     keyframes_exported=exporter.num_keyframes if exporter is not None else 0,
                     robot_radius_m=explorer_cfg.robot_radius_m,
                     fov_deg=camera.config.fov_deg,
-                    pose_source_label=pose_source.upper(),
+                    pose_source_label=(
+                        f"{pose_source.upper()}+EKF" if ekf is not None else pose_source.upper()
+                    ),
                     ate_live_m=ate_live,
                     loop_closures=len(slam.loop_events) if slam is not None else 0,
                     gt_trail_world=gt_trail if slam is not None else (),
@@ -840,6 +1081,12 @@ def run_explore_demo(
                     voxel_grid=voxel_grid,
                     frontiers_3d=frontiers_3d,
                     planned_path_3d=active_path_3d,
+                    dynamic_obstacles=[
+                        (pos[0], pos[1]) for _, pos in env.get_dynamic_obstacle_positions()
+                    ],
+                    battery_pct=(last_bat_pct if battery.enabled else None),
+                    battery_voltage_v=(last_bat_v if battery.enabled else None),
+                    low_battery_triggered=low_bat_triggered,
                 )
                 cv2.imshow(
                     EXPLORE_WINDOW_NAME,
@@ -910,12 +1157,19 @@ def run_explore_demo(
                     gt_history.clear()
                     collisions = 0
                     completed = False
+                    noise_model.reset()
+                    battery.reset()
                     state = env._getDroneStateVector(0)
                     rpos = state[0:3].copy()
                     ryaw = yaw_from_quaternion(state[3:7])
-                    prev_gt_yaw = ryaw
+                    prev_gt_yaw = None
+                    prev_gt_vel = None
+                    low_bat_triggered = False
+                    low_bat_rth_sent = False
                     if slam is not None:
                         slam.reset(initial_pos=rpos, initial_yaw=ryaw)
+                    if ekf is not None:
+                        ekf.reset(initial_pos=rpos, initial_yaw=ryaw)
                     home_xy = (float(rpos[0]), float(rpos[1]))
                     explorer.reset(initial_yaw=ryaw, home_xy=home_xy)
                     desired_manual_yaw = ryaw
@@ -1072,4 +1326,10 @@ def run_explore_demo(
         voxel_ply_path=voxel_ply_path,
         voxel_iso_png_path=voxel_iso_png_path,
         bundle_dir=bundle_dir,
+        battery_remaining_pct=last_bat_pct,
+        low_battery_rth_triggered=low_bat_triggered,
+        ekf_enabled=(ekf is not None),
+        ekf_final_gyro_bias_deg_s=(
+            math.degrees(ekf.state.gyro_bias_z) if ekf is not None else 0.0
+        ),
     )

@@ -32,6 +32,8 @@ class VoxelGridConfig:
     max_range_m: float = 4.2
     hit_log_odds: float = 0.85
     miss_log_odds: float = -0.35
+    enable_dynamic_clearing: bool = False
+    dynamic_clear_log_odds: float = -1.10
     log_odds_min: float = -4.0
     log_odds_max: float = 4.0
     free_threshold: float = 0.35
@@ -369,8 +371,20 @@ class VoxelGrid:
         lo_max = float(cfg.log_odds_max)
         hit_inc = float(cfg.hit_log_odds) * float(weight)
         miss_inc = float(cfg.miss_log_odds) * float(weight)
+        dyn_clear_inc = min(miss_inc, float(cfg.dynamic_clear_log_odds) * float(weight))
 
-        if np.any(free_only):
+        if cfg.enable_dynamic_clearing:
+            free_was_occ = free_only & (self.log_odds > 0.0)
+            free_other = free_only & (~free_was_occ)
+            if np.any(free_was_occ):
+                self.log_odds[free_was_occ] = np.clip(
+                    self.log_odds[free_was_occ] + dyn_clear_inc, lo_min, lo_max
+                )
+            if np.any(free_other):
+                self.log_odds[free_other] = np.clip(
+                    self.log_odds[free_other] + miss_inc, lo_min, lo_max
+                )
+        elif np.any(free_only):
             self.log_odds[free_only] = np.clip(
                 self.log_odds[free_only] + miss_inc, lo_min, lo_max
             )
@@ -851,6 +865,7 @@ class VoxelGrid:
         gt_drone_pos: np.ndarray | None = None,
         loop_closure_segments: Sequence[tuple[tuple[float, float], tuple[float, float]]] = (),
         home_pos: tuple[float, float] | None = None,
+        dynamic_obstacles: Sequence[tuple[float, float]] = (),
     ) -> np.ndarray:
         """Render top-down altitude-band voxel map + bottom XZ side cross-section."""
         cls = self.classification()
@@ -954,6 +969,11 @@ class VoxelGrid:
                 fc.target_world[0], fc.target_world[1], canvas_w, top_h
             )
             cv2.circle(top, fp, 3, (20, 195, 220), -1, cv2.LINE_AA)
+
+        for ox, oy in dynamic_obstacles:
+            op = self._world_to_canvas_xy(ox, oy, canvas_w, top_h)
+            cv2.rectangle(top, (op[0] - 5, op[1] - 5), (op[0] + 5, op[1] + 5), (218, 70, 200), -1)
+            cv2.rectangle(top, (op[0] - 5, op[1] - 5), (op[0] + 5, op[1] + 5), (40, 20, 40), 1)
 
         if drone_pos is not None:
             dx, dy = float(drone_pos[0]), float(drone_pos[1])
