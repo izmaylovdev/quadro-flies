@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>quadro-flies</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: dark; --bg: #14171b; --panel: #1e2228; --line: #323841;
+          --ink: #eceff3; --muted: #a3adb9; --live: #57c98a; --warn: #f0b24a; }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; gap: 16px;
+         padding: 16px 20px; background: var(--bg); color: var(--ink);
+         font: 15px/1.45 system-ui, sans-serif; }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; }
+  h1 { margin: 0; font-size: 20px; font-weight: 600; overflow-wrap: anywhere; }
+  #state::before { content: ""; display: inline-block; width: 9px; height: 9px;
+                   margin-right: 7px; border-radius: 50%; background: var(--muted); }
+  #state[data-state=live]::before { background: var(--live); }
+  #state[data-state=waiting]::before, #state[data-state=offline]::before { background: var(--warn); }
+  #activity { color: var(--muted); }
+  main { flex: 1; display: grid; grid-template-columns: 1fr 1fr; gap: 16px; min-height: 0; }
+  section { display: flex; flex-direction: column; min-width: 0; background: var(--panel);
+            border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .bar { display: flex; align-items: center; justify-content: space-between; min-height: 46px;
+         padding: 6px 14px; border-bottom: 1px solid var(--line); }
+  h2 { margin: 0; font-size: 15px; font-weight: 600; }
+  .view { flex: 1; position: relative; min-height: 300px; }
+  .view canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+  #cloud { cursor: grab; touch-action: none; }
+  #cloud:active { cursor: grabbing; }
+  #cloud:focus-visible { outline: 2px solid var(--ink); outline-offset: -2px; }
+  .view #hint { inset: auto 0 10px; width: auto; font-size: 13px; pointer-events: none; }
+  .view p { position: absolute; inset: 0; margin: auto; width: 34ch; max-width: 90%;
+            height: fit-content; text-align: center; color: var(--muted); }
+  [hidden] { display: none !important; }
+  button { font: inherit; padding: 4px 12px; color: var(--muted); background: none;
+           border: 1px solid var(--line); cursor: pointer; }
+  #reset { position: absolute; top: 10px; right: 10px; border-radius: 6px; background: var(--panel); }
+  #views button:first-child { border-radius: 6px 0 0 6px; }
+  #views button:last-child { border-radius: 0 6px 6px 0; margin-left: -1px; }
+  button[aria-pressed=true] { color: var(--ink); background: var(--line); }
+  button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+  dl { display: flex; flex-wrap: wrap; gap: 10px 36px; margin: 0; min-height: 48px; }
+  dt { color: var(--muted); font-size: 13px; }
+  dd { margin: 0; font-size: 18px; font-variant-numeric: tabular-nums; }
+  @media (max-width: 800px) { main { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="source">quadro-flies</h1>
+  <span id="state" role="status">Connecting</span>
+  <span id="activity"></span>
+</header>
+<main>
+  <section aria-labelledby="video-title">
+    <div class="bar"><h2 id="video-title">Video</h2></div>
+    <div class="view"><canvas id="video" role="img" aria-label="Live video from the source" hidden></canvas>
+      <p id="video-note">Waiting for the first frame.</p></div>
+  </section>
+  <section aria-labelledby="map-title">
+    <div class="bar"><h2 id="map-title">Map</h2>
+      <div id="views" hidden>
+        <button type="button" data-view="map" aria-pressed="true">Top view</button><button
+          type="button" data-view="cloud" aria-pressed="false">3D</button>
+      </div></div>
+    <div class="view"><canvas id="map" role="img" aria-label="Map built so far" hidden></canvas>
+      <canvas id="cloud" tabindex="0" role="img" hidden
+        aria-label="3D map. Arrow keys rotate, plus and minus zoom, 0 resets the view."></canvas>
+      <button type="button" id="reset" hidden>Reset view</button>
+      <p id="hint" hidden>Drag to rotate, scroll to zoom, right-drag to move</p>
+      <p id="map-note">Waiting for the first map.</p></div>
+  </section>
+</main>
+<dl id="metrics"></dl>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(done => setTimeout(done, ms));
+const STATES = { starting: "Starting", live: "Live", waiting: "No signal",
+                 finished: "Finished", offline: "Dashboard stopped" };
+let mapView = "map";
+
+// Ask for an image newer than the one on screen, draw it, repeat.
+// A canvas keeps the old image until the new one is ready, so it never flickers.
+async function follow(canvas, note, currentName, wanted = () => true) {
+  const context = canvas.getContext("2d");
+  let name = "", version = 0;
+  for (;;) {
+    if (document.hidden || !wanted()) { await sleep(150); continue; }
+    if (name !== currentName()) { name = currentName(); version = 0; }
+    try {
+      const reply = await fetch(`/image/${name}?after=${version}`);
+      if (reply.status === 200) {
+        const next = Number(reply.headers.get("X-Version"));
+        const image = await createImageBitmap(await reply.blob());
+        if (name === currentName()) {
+          if (canvas.width !== image.width || canvas.height !== image.height) {
+            canvas.width = image.width;
+            canvas.height = image.height;
+          }
+          context.drawImage(image, 0, 0);
+          canvas.hidden = !wanted();
+          note.hidden = true;
+          version = next;
+        }
+        image.close();
+      } else if (reply.status !== 204) {
+        await sleep(1000);
+      }
+    } catch {
+      version = 0;  // the server may have restarted and begun counting again
+      await sleep(1000);
+    }
+  }
+}
+
+// Interactive 3D map. The eye circles a target point; y is up.
+const viewer = (() => {
+  const canvas = $("cloud"), START = { yaw: 0.5, pitch: 0.5 };
+  const gl = canvas.getContext("webgl", { antialias: true });
+  let shown = false, touched = false, queued = false, data = null;
+  let yaw = START.yaw, pitch = START.pitch, distance = 1, target = [0, 0, 0];
+  if (!gl) return { show(on) { $("hint").hidden = !on; $("map").hidden = on;
+                     $("hint").textContent = "This browser can't show 3D (WebGL is off)."; },
+                    load() {}, active: () => false };
+
+  function program(vertex, fragment) {
+    const made = gl.createProgram();
+    for (const [type, text] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader, text);
+      gl.compileShader(shader);
+      gl.attachShader(made, shader);
+    }
+    gl.bindAttribLocation(made, 0, "position");
+    gl.bindAttribLocation(made, 1, "color");
+    gl.linkProgram(made);
+    if (!gl.getProgramParameter(made, gl.LINK_STATUS)) console.error("3D view failed to build");
+    return made;
+  }
+  const shader = program(`
+    attribute vec3 position, color;
+    uniform mat4 view; uniform vec4 tint; uniform vec2 size;
+    varying vec3 shade;
+    void main() {
+      gl_Position = view * vec4(position, 1.0);
+      gl_PointSize = clamp(size.x / gl_Position.w, size.y, 64.0);
+      shade = mix(0.25 + 0.75 * color, tint.rgb, tint.a);
+    }`, `
+    precision mediump float; varying vec3 shade;
+    void main() { gl_FragColor = vec4(shade, 1.0); }`);
+  const at = name => gl.getUniformLocation(shader, name);
+  const places = gl.createBuffer(), colors = gl.createBuffer(), edges = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, edges);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,
+                new Uint16Array([0, 1, 0, 2, 0, 3, 0, 4, 1, 2, 2, 3, 3, 4, 4, 1]), gl.STATIC_DRAW);
+  gl.enable(gl.DEPTH_TEST);
+  gl.clearColor(0.078, 0.09, 0.106, 1);
+
+  // Screen directions in the world: right, up, and from the target to the eye.
+  function axes() {
+    const [cy, sy, cp, sp] = [Math.cos(yaw), Math.sin(yaw), Math.cos(pitch), Math.sin(pitch)];
+    return [[cy, 0, -sy], [-sy * sp, cp, -cy * sp], [sy * cp, sp, cy * cp]];
+  }
+  const focal = () => 1.6 * Math.min(1, canvas.width / canvas.height);
+
+  function draw() {
+    queued = false;
+    if (!shown || !data) return;
+    const ratio = window.devicePixelRatio || 1;
+    const w = Math.round(canvas.clientWidth * ratio), h = Math.round(canvas.clientHeight * ratio);
+    if (!w || !h) return;
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    gl.viewport(0, 0, w, h);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    const [r, u, b] = axes(), f = focal();
+    const near = distance * 0.02, far = distance * 4 + data.radius * 20;
+    const dot = a => -(a[0] * target[0] + a[1] * target[1] + a[2] * target[2]);
+    const fx = f * h / w, zs = (far + near) / (far - near), zt = -2 * far * near / (far - near);
+    const depth = [-b[0], -b[1], -b[2], distance - dot(b)];
+    const matrix = new Float32Array(16);
+    for (let i = 0; i < 4; i++) {
+      matrix[4 * i] = fx * (i < 3 ? r[i] : dot(r));
+      matrix[4 * i + 1] = f * (i < 3 ? u[i] : dot(u));
+      matrix[4 * i + 2] = zs * depth[i] + (i === 3 ? zt : 0);
+      matrix[4 * i + 3] = depth[i];
+    }
+    gl.useProgram(shader);
+    gl.uniformMatrix4fv(at("view"), false, matrix);
+    gl.uniform2f(at("size"), data.pointSize * f * h / 2, 3 * ratio);
+    gl.bindBuffer(gl.ARRAY_BUFFER, places);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, colors);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 3, gl.UNSIGNED_BYTE, true, 0, 0);
+    gl.uniform4f(at("tint"), 0, 0, 0, 0);
+    gl.drawArrays(gl.POINTS, 0, data.points);
+    gl.disableVertexAttribArray(1);
+    // The path and camera stay visible through the map.
+    gl.disable(gl.DEPTH_TEST);
+    gl.uniform4f(at("tint"), 0.34, 0.79, 0.54, 1);
+    gl.drawArrays(gl.LINE_STRIP, data.points, data.path);
+    if (data.camera) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, places);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 12 * (data.points + data.path));
+      gl.uniform4f(at("tint"), 0.94, 0.7, 0.29, 1);
+      gl.drawElements(gl.LINES, 16, gl.UNSIGNED_SHORT, 0);
+    }
+    gl.enable(gl.DEPTH_TEST);
+  }
+  const redraw = () => { if (!queued) { queued = true; requestAnimationFrame(draw); } };
+
+  // Follow the growing map until someone takes over the view.
+  function fit() {
+    if (!data) return;
+    target = [...data.centre];
+    distance = data.radius * 2.1;
+  }
+  function reset() {
+    touched = false;
+    ({ yaw, pitch } = START);
+    fit();
+    redraw();
+  }
+  function rotate(dx, dy) {
+    yaw -= dx;
+    pitch = Math.max(-1.55, Math.min(1.55, pitch + dy));
+    touched = true;
+    redraw();
+  }
+  function zoom(factor) {
+    const size = data ? data.radius : 1;
+    distance = Math.max(size * 0.02, Math.min(size * 20, distance * factor));
+    touched = true;
+    redraw();
+  }
+  function pan(dx, dy) {
+    const [r, u] = axes(), unit = 2 * distance / (focal() * canvas.clientHeight);
+    target = target.map((v, i) => v + (-dx * r[i] + dy * u[i]) * unit);
+    touched = true;
+    redraw();
+  }
+
+  const fingers = new Map();
+  const spread = () => { const [a, b] = [...fingers.values()];
+                         return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2,
+                                  gap: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)) }; };
+  canvas.addEventListener("pointerdown", e => {
+    canvas.setPointerCapture(e.pointerId);
+    fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  });
+  canvas.addEventListener("pointermove", e => {
+    const last = fingers.get(e.pointerId);
+    if (!last) return;
+    const now = { x: e.clientX, y: e.clientY };
+    if (fingers.size === 2) {
+      const before = spread();
+      fingers.set(e.pointerId, now);
+      const after = spread();
+      pan(after.x - before.x, after.y - before.y);
+      zoom(before.gap / after.gap);
+      return;
+    }
+    fingers.set(e.pointerId, now);
+    const dx = now.x - last.x, dy = now.y - last.y;
+    if (e.buttons & 6 || e.shiftKey) pan(dx, dy);
+    else rotate(dx * 0.006, dy * 0.006);
+  });
+  for (const end of ["pointerup", "pointercancel"])
+    canvas.addEventListener(end, e => fingers.delete(e.pointerId));
+  canvas.addEventListener("contextmenu", e => e.preventDefault());
+  canvas.addEventListener("wheel", e => {
+    e.preventDefault();
+    const lines = e.deltaMode === 1 ? 30 : 1;
+    zoom(Math.exp(Math.max(-200, Math.min(200, e.deltaY * lines)) * 0.0015));
+  }, { passive: false });
+  canvas.addEventListener("keydown", e => {
+    const act = { ArrowLeft: () => rotate(0.1, 0), ArrowRight: () => rotate(-0.1, 0),
+                  ArrowUp: () => rotate(0, 0.1), ArrowDown: () => rotate(0, -0.1),
+                  "+": () => zoom(0.85), "=": () => zoom(0.85), "-": () => zoom(1.18),
+                  0: reset }[e.key];
+    if (act && !e.ctrlKey && !e.metaKey) { e.preventDefault(); act(); }
+  });
+  $("reset").addEventListener("click", reset);
+  new ResizeObserver(redraw).observe(canvas.parentElement);
+
+  return {
+    active: () => shown,
+    show(on) {
+      shown = on;
+      $("map").hidden = on;
+      for (const id of ["cloud", "reset", "hint"]) $(id).hidden = !on;
+      redraw();
+    },
+    load(buffer) {
+      const head = new Float32Array(buffer, 0, 8);
+      const count = head[0] + head[1] + head[2];
+      gl.bindBuffer(gl.ARRAY_BUFFER, places);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(buffer, 32, 3 * count), gl.DYNAMIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, colors);
+      gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(buffer, 32 + 12 * count), gl.DYNAMIC_DRAW);
+      data = { points: head[0], path: head[1], camera: head[2],
+               centre: [head[3], head[4], head[5]], radius: head[6], pointSize: head[7] };
+      if (!touched) fit();
+      redraw();
+    },
+  };
+})();
+
+async function followCloud() {
+  let version = 0;
+  for (;;) {
+    if (document.hidden || !viewer.active()) { await sleep(150); continue; }
+    try {
+      const reply = await fetch(`/image/cloud?after=${version}`);
+      if (reply.status === 200) {
+        viewer.load(await reply.arrayBuffer());
+        version = Number(reply.headers.get("X-Version"));
+      } else if (reply.status !== 204) {
+        await sleep(1000);
+      }
+    } catch {
+      version = 0;
+      await sleep(1000);
+    }
+  }
+}
+
+function showState(state, activity) {
+  $("state").dataset.state = state;
+  const text = STATES[state] || state;
+  if ($("state").textContent !== text) $("state").textContent = text;
+  $("activity").textContent = activity;
+}
+
+function showMetrics(metrics) {
+  $("metrics").replaceChildren(...metrics.map(([name, value]) => {
+    const item = document.createElement("div");
+    const dt = document.createElement("dt"), dd = document.createElement("dd");
+    dt.textContent = name;
+    dd.textContent = value;
+    item.append(dt, dd);
+    return item;
+  }));
+}
+
+async function followStatus() {
+  for (;;) {
+    try {
+      const status = await (await fetch("/status")).json();
+      $("source").textContent = status.source || "quadro-flies";
+      showState(status.state || "starting", status.activity || "");
+      showMetrics(status.metrics || []);
+      $("views").hidden = !status.images.includes("cloud");
+      if (!status.images.includes("map")) {
+        $("map").hidden = true;
+        $("map-note").hidden = false;
+        $("map-note").textContent = status.map_note || "Waiting for the first map.";
+      }
+    } catch {
+      showState("offline", "Showing the last images received.");
+    }
+    await sleep(400);
+  }
+}
+
+for (const button of $("views").children) {
+  button.addEventListener("click", () => {
+    mapView = button.dataset.view;
+    viewer.show(mapView === "cloud");
+    for (const other of $("views").children)
+      other.setAttribute("aria-pressed", String(other === button));
+  });
+}
+follow($("video"), $("video-note"), () => "video");
+follow($("map"), $("map-note"), () => "map", () => mapView === "map");
+followCloud();
+followStatus();
+</script>
+</body>
+</html>

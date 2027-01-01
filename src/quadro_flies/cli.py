@@ -4,18 +4,79 @@ from __future__ import annotations
 
 import argparse
 import time
+import webbrowser
 from collections.abc import Sequence
+from pathlib import Path
 
 import numpy as np
 from gym_pybullet_drones.utils.utils import sync
 
 from quadro_flies.envs.room_aviary import RoomAviary
 from quadro_flies.mapping.colmap_verify import ColmapVerifyConfig, run_colmap_verification
+from quadro_flies.mapping.mono_slam import MonocularSlam, MonoSlamConfig
 from quadro_flies.sim.demo_flight import run_demo_flight
 from quadro_flies.sim.explore_demo import run_explore_demo
 from quadro_flies.sim.mission_demo import run_mission_demo
 from quadro_flies.sim.pov_demo import run_pov_flow_demo, run_pov_manual_flight
+from quadro_flies.ui import DashboardServer, run_simulation, run_video
 from quadro_flies.utils.device import select_device
+from quadro_flies.video.calibration import CameraCalibration, FrameRectifier
+from quadro_flies.video.sources import (
+    SIYI_ZR10_CALIBRATION,
+    VideoSourceError,
+    hide_credentials,
+    open_video_source,
+)
+from quadro_flies.video.tools import run_calibration, run_preview
+
+# Typical along the longer side for webcams and a phone's main camera.
+_DEFAULT_FOV_DEG = 65.0
+_SOURCE_HELP = "Camera number (0), /dev/videoN, stream URL (rtsp://...), zr10, or a video file."
+
+
+def _parse_size(text: str) -> tuple[int, int]:
+    try:
+        width, height = (int(v) for v in text.lower().split("x"))
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected WIDTHxHEIGHT, such as 1280x720") from None
+    if width <= 0 or height <= 0:
+        raise argparse.ArgumentTypeError("width and height must be positive")
+    return width, height
+
+
+def _add_webcam_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--capture-size",
+        type=_parse_size,
+        default=None,
+        help="Webcam capture mode as WIDTHxHEIGHT (default: the camera's own).",
+    )
+    parser.add_argument(
+        "--lock-focus",
+        action="store_true",
+        help="Turn off webcam autofocus, which shifts the calibration. Stays off afterwards.",
+    )
+
+
+def _add_lens_arguments(parser: argparse.ArgumentParser) -> None:
+    lens_group = parser.add_mutually_exclusive_group()
+    lens_group.add_argument(
+        "--calibration",
+        default=None,
+        help="Calibration JSON from calibrate-camera, used to remove lens distortion.",
+    )
+    lens_group.add_argument(
+        "--hfov",
+        type=float,
+        default=None,
+        help="Approximate horizontal field of view in degrees, if not calibrated.",
+    )
+    parser.add_argument(
+        "--width",
+        type=int,
+        default=None,
+        help="Resize frames to this width in pixels (default: no resizing).",
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -466,6 +527,88 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Allow bundle adjustment to refine focal length.",
     )
 
+    preview_parser = subparsers.add_parser(
+        "video-preview",
+        help="Show a webcam, video file, or IP camera as SLAM will receive it.",
+    )
+    preview_parser.add_argument("source", help=_SOURCE_HELP)
+    _add_lens_arguments(preview_parser)
+    preview_parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="Read frames and print statistics without opening a window.",
+    )
+    preview_parser.add_argument(
+        "--max-frames",
+        type=int,
+        default=None,
+        help="Stop after this many frames.",
+    )
+    _add_webcam_arguments(preview_parser)
+
+    calibrate_parser = subparsers.add_parser(
+        "calibrate-camera",
+        help="Calibrate a camera from a printed chessboard.",
+    )
+    calibrate_parser.add_argument("source", help=_SOURCE_HELP)
+    calibrate_parser.add_argument(
+        "--output",
+        required=True,
+        help="Where to save the calibration JSON.",
+    )
+    calibrate_parser.add_argument(
+        "--columns", type=int, default=9, help="Inner corners per row (default: 9)."
+    )
+    calibrate_parser.add_argument(
+        "--rows", type=int, default=6, help="Inner corners per column (default: 6)."
+    )
+    calibrate_parser.add_argument(
+        "--square-mm", type=float, default=25.0, help="Square size in mm (default: 25)."
+    )
+    calibrate_parser.add_argument(
+        "--views", type=int, default=20, help="Distinct board views to collect (default: 20)."
+    )
+    calibrate_parser.add_argument(
+        "--headless", action="store_true", help="Run without opening a window."
+    )
+    _add_webcam_arguments(calibrate_parser)
+
+    ui_parser = subparsers.add_parser(
+        "ui",
+        help="Show live video and the map being built in a browser.",
+    )
+    ui_parser.add_argument(
+        "source",
+        nargs="?",
+        default="sim",
+        help="sim for the simulator (default), or any video source. " + _SOURCE_HELP,
+    )
+    ui_parser.add_argument(
+        "--layout",
+        choices=["default", "cluttered", "furniture", "apartment", "multilevel"],
+        default="multilevel",
+        help="Simulated room (default: multilevel).",
+    )
+    ui_parser.add_argument(
+        "--duration",
+        type=float,
+        default=600.0,
+        help="Longest simulated flight in seconds (default: 600).",
+    )
+    ui_parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Address to serve on (default: this computer only). There is no password.",
+    )
+    ui_parser.add_argument(
+        "--port", type=int, default=8080, help="Port to serve on; 0 picks a free one."
+    )
+    ui_parser.add_argument(
+        "--no-browser", action="store_true", help="Do not open a browser tab."
+    )
+    _add_lens_arguments(ui_parser)
+    _add_webcam_arguments(ui_parser)
+
     return parser
 
 
@@ -775,6 +918,112 @@ def _cmd_colmap_verify(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_video_preview(args: argparse.Namespace) -> int:
+    try:
+        calibration = CameraCalibration.load(args.calibration) if args.calibration else None
+        rectifier = FrameRectifier(calibration, output_width=args.width, hfov_deg=args.hfov)
+        source = open_video_source(
+            args.source, rectifier, capture_size=args.capture_size, lock_focus=args.lock_focus
+        )
+        try:
+            result = run_preview(source, gui=not args.headless, max_frames=args.max_frames)
+        finally:
+            source.close()
+    except (OSError, ValueError, VideoSourceError) as exc:
+        print(f"Error: {exc}")
+        return 1
+    size = "none" if result.size is None else f"{result.size[0]}x{result.size[1]}"
+    print(
+        f"Preview finished: frames={result.frames}, dropped={result.dropped}, "
+        f"duration={result.duration_sec:.2f}s, size={size}, "
+        f"intrinsics={'yes' if result.calibrated else 'no'}"
+    )
+    return 0
+
+
+def _cmd_calibrate_camera(args: argparse.Namespace) -> int:
+    try:
+        source = open_video_source(
+            args.source, capture_size=args.capture_size, lock_focus=args.lock_focus
+        )
+        try:
+            calib = run_calibration(
+                source,
+                columns=args.columns,
+                rows=args.rows,
+                square_m=args.square_mm / 1000.0,
+                target_views=args.views,
+                gui=not args.headless,
+            )
+        finally:
+            source.close()
+        path = calib.save(args.output)
+    except KeyboardInterrupt:
+        print("Calibration cancelled.")
+        return 1
+    except (OSError, ValueError, VideoSourceError) as exc:
+        print(f"Error: {exc}")
+        return 1
+    print(f"Saved calibration: {path} (error={calib.rms_px:.3f}px, aim for under 0.5px)")
+    return 0
+
+
+def _cmd_ui(args: argparse.Namespace) -> int:
+    source = None
+    slam = None
+    try:
+        if args.source != "sim":
+            calibration = CameraCalibration.load(args.calibration) if args.calibration else None
+            guess = None
+            if calibration is None and args.hfov is None:
+                if args.source.lower() == "zr10":
+                    calibration = SIYI_ZR10_CALIBRATION
+                else:
+                    guess = _DEFAULT_FOV_DEG  # a starting point that SLAM refines
+            rectifier = FrameRectifier(
+                calibration,
+                output_width=args.width,
+                hfov_deg=args.hfov,
+                long_side_fov_deg=guess,
+            )
+            source = open_video_source(
+                args.source, rectifier, capture_size=args.capture_size, lock_focus=args.lock_focus
+            )
+        with DashboardServer(args.host, args.port) as server:
+            print(f"Dashboard: {server.url} (press Ctrl+C to stop)", flush=True)
+            if not server.local_only:
+                print("Warning: anyone who can reach this computer can watch.", flush=True)
+            if not args.no_browser:
+                webbrowser.open(server.url)
+            if source is None:
+                run_simulation(server, layout=args.layout, duration_sec=args.duration)
+            else:
+                name = args.source
+                name = hide_credentials(name) if "://" in name else Path(name).name
+                slam = MonocularSlam(
+                    MonoSlamConfig(
+                        refine_focal=calibration is None, background=source.is_live
+                    )
+                )
+                run_video(
+                    server, source, f"Camera {name}" if name.isdecimal() else name, slam
+                )
+            # Keep the final video frame and map on screen.
+            while True:
+                time.sleep(3600)
+    except KeyboardInterrupt:
+        print("Dashboard stopped.")
+    except (OSError, ValueError, VideoSourceError) as exc:
+        print(f"Error: {exc}")
+        return 1
+    finally:
+        if slam is not None:
+            slam.close()
+        if source is not None:
+            source.close()
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -790,5 +1039,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_mission(args)
     if args.command == "colmap-verify":
         return _cmd_colmap_verify(args)
+    if args.command == "video-preview":
+        return _cmd_video_preview(args)
+    if args.command == "calibrate-camera":
+        return _cmd_calibrate_camera(args)
+    if args.command == "ui":
+        return _cmd_ui(args)
     parser.error(f"Unknown command: {args.command}")
     return 2
