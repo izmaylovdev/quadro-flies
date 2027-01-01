@@ -1,5 +1,12 @@
 """Classical autonomous flight controllers."""
 
+from quadro_flies.control.mission_controller import (
+    MissionCommand,
+    MissionConfig,
+    MissionController,
+    MissionState,
+    MissionType,
+)
 from quadro_flies.control.vacuum_explorer import (
     ExplorerCommand,
     ExplorerConfig,
@@ -11,5 +18,10 @@ __all__ = [
     "ExplorerCommand",
     "ExplorerConfig",
     "ExplorerState",
+    "MissionCommand",
+    "MissionConfig",
+    "MissionController",
+    "MissionState",
+    "MissionType",
     "VacuumExplorer",
 ]

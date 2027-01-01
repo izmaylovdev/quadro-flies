@@ -341,6 +341,28 @@ def generate_floor_texture(size: int = 256, seed: int = 0) -> np.ndarray:
     return out
 
 
+def generate_aruco_board_texture(
+    marker_id: int,
+    size: int = 256,
+    dictionary_id: int = cv2.aruco.DICT_4X4_50,
+    flip_horizontal: bool = False,
+) -> np.ndarray:
+    """Generate a high-contrast RGB ArUco signboard texture with quiet zone."""
+    out_size = max(64, int(size))
+    margin = max(12, out_size // 6)
+    inner_size = max(32, out_size - 2 * margin)
+    aruco_dict = cv2.aruco.getPredefinedDictionary(int(dictionary_id))
+    marker_gray = cv2.aruco.generateImageMarker(aruco_dict, int(marker_id), inner_size)
+    canvas = np.full((out_size, out_size), 255, dtype=np.uint8)
+    canvas[margin : margin + inner_size, margin : margin + inner_size] = marker_gray
+    if flip_horizontal:
+        canvas = cv2.flip(canvas, 1)
+    rgb = cv2.cvtColor(canvas, cv2.COLOR_GRAY2RGB)
+    # Thin dark border around the outer white signboard edge.
+    cv2.rectangle(rgb, (0, 0), (out_size - 1, out_size - 1), (36, 42, 52), 4)
+    return rgb
+
+
 def write_room_textures(
     directory: Path,
     size: int = 512,

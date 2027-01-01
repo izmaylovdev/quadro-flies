@@ -13,6 +13,7 @@ from quadro_flies.envs.room_aviary import RoomAviary
 from quadro_flies.mapping.colmap_verify import ColmapVerifyConfig, run_colmap_verification
 from quadro_flies.sim.demo_flight import run_demo_flight
 from quadro_flies.sim.explore_demo import run_explore_demo
+from quadro_flies.sim.mission_demo import run_mission_demo
 from quadro_flies.sim.pov_demo import run_pov_flow_demo, run_pov_manual_flight
 from quadro_flies.utils.device import select_device
 
@@ -237,6 +238,111 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional path to export colored occupied 3D voxels as ASCII .ply.",
     )
+    explore_parser.add_argument(
+        "--save-bundle",
+        default=None,
+        help="Optional directory to save a persistent SLAM map bundle for missions.",
+    )
+
+    mission_parser = subparsers.add_parser(
+        "mission",
+        help="Run Patrol or Search & Find missions on a saved SLAM map bundle.",
+    )
+    mission_parser.add_argument(
+        "--map",
+        dest="map_bundle",
+        required=True,
+        help="Path to a persistent SLAM map bundle saved with --save-bundle.",
+    )
+    mission_parser.add_argument(
+        "--type",
+        dest="mission_type",
+        choices=("patrol", "search"),
+        default="patrol",
+        help="Mission profile: patrol or search (default: patrol).",
+    )
+    mission_parser.add_argument(
+        "--waypoints",
+        default=None,
+        help="Optional comma-separated waypoint names (default: all non-home rooms).",
+    )
+    mission_parser.add_argument(
+        "--target-id",
+        type=int,
+        default=7,
+        help="ArUco marker ID (DICT_4X4_50) for search missions (default: 7).",
+    )
+    mission_parser.add_argument(
+        "--target-room",
+        default=None,
+        help="Optional room name where the ArUco target signboard is placed.",
+    )
+    mission_parser.add_argument(
+        "--kidnapped",
+        action="store_true",
+        help="Spawn at an unknown pose and relocalize visually via ORB+PnP spin.",
+    )
+    mission_parser.add_argument(
+        "--spawn-xyz",
+        default=None,
+        help="Optional custom spawn coordinates 'x,y,z' in meters.",
+    )
+    mission_parser.add_argument(
+        "--spawn-yaw-deg",
+        type=float,
+        default=None,
+        help="Optional custom spawn heading in degrees.",
+    )
+    mission_parser.add_argument(
+        "--pose-source",
+        choices=("slam", "gt"),
+        default="slam",
+        help="Pose source: slam (relocalization+VO) or gt (default: slam).",
+    )
+    mission_parser.add_argument(
+        "--output-dir",
+        default=None,
+        help="Optional directory to save mission_report.json, mission_map.png, and photos.",
+    )
+    mission_parser.add_argument(
+        "--duration",
+        type=float,
+        default=95.0,
+        help="Max mission duration in seconds for headless/no-wait runs (default: 95.0).",
+    )
+    mission_parser.add_argument(
+        "--speed",
+        type=float,
+        default=0.80,
+        help="Cruise velocity scale in (0, 1] (default: 0.80).",
+    )
+    mission_parser.add_argument(
+        "--width",
+        type=int,
+        default=240,
+        help="Onboard POV camera width in pixels (default: 240).",
+    )
+    mission_parser.add_argument(
+        "--height",
+        type=int,
+        default=180,
+        help="Onboard POV camera height in pixels (default: 180).",
+    )
+    mission_parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="Run without opening PyBullet or OpenCV GUI windows.",
+    )
+    mission_parser.add_argument(
+        "--no-wait",
+        action="store_true",
+        help="Close GUI windows automatically when duration ends.",
+    )
+    mission_parser.add_argument(
+        "--no-rth",
+        action="store_true",
+        help="Disable automatic Return-to-Home docking at mission completion.",
+    )
 
     colmap_parser = subparsers.add_parser(
         "colmap-verify",
@@ -413,6 +519,7 @@ def _cmd_explore(args: argparse.Namespace) -> int:
         enable_3d=args.enable_3d,
         voxel_resolution_m=args.voxel_resolution,
         save_voxel_ply=args.save_voxel_ply,
+        save_bundle_dir=args.save_bundle,
     )
     home_err_str = f"{result.home_error_m:.3f}m" if result.home_error_m is not None else "n/a"
     print(
@@ -454,6 +561,76 @@ def _cmd_explore(args: argparse.Namespace) -> int:
         print(f"Saved 3D isometric PNG: {result.voxel_iso_png_path}")
     if result.colmap_dir is not None:
         print(f"Exported COLMAP dataset: {result.colmap_dir}")
+    if result.bundle_dir is not None:
+        print(f"Saved SLAM map bundle: {result.bundle_dir}")
+    return 0
+
+
+def _cmd_mission(args: argparse.Namespace) -> int:
+    wp_list = None
+    if args.waypoints:
+        wp_list = [w.strip() for w in str(args.waypoints).split(",") if w.strip()]
+    spawn_xyz = None
+    if args.spawn_xyz:
+        parts = [float(v.strip()) for v in str(args.spawn_xyz).split(",")]
+        if len(parts) != 3:
+            print("Error: --spawn-xyz must be 'x,y,z'.")
+            return 2
+        spawn_xyz = (parts[0], parts[1], parts[2])
+
+    res = run_mission_demo(
+        map_bundle_dir=args.map_bundle,
+        mission_type=args.mission_type,
+        gui=not args.headless,
+        duration_sec=args.duration,
+        speed_scale=args.speed,
+        width=args.width,
+        height=args.height,
+        waypoint_names=wp_list,
+        target_ids=(int(args.target_id),),
+        target_room=args.target_room,
+        kidnapped=args.kidnapped,
+        spawn_xyz=spawn_xyz,
+        spawn_yaw_deg=args.spawn_yaw_deg,
+        pose_source=args.pose_source,
+        enable_rth=not args.no_rth,
+        output_dir=args.output_dir,
+        wait_on_finish=not args.no_wait,
+    )
+    reloc_str = "n/a"
+    if res.kidnapped:
+        if res.relocalized and res.relocalization_time_sec is not None:
+            reloc_str = (
+                f"OK in {res.relocalization_time_sec:.1f}s "
+                f"(pos_err={res.relocalization_pos_err_m:.3f}m, "
+                f"yaw_err={res.relocalization_yaw_err_deg:.1f}deg)"
+            )
+        else:
+            reloc_str = "FAILED"
+    print(
+        f"Mission finished [{res.mission_type.value.upper()} / {res.layout}]: "
+        f"state={res.final_state.value}, completed={res.completed}, "
+        f"frames={res.total_frames}, collisions={res.collisions}, "
+        f"reloc={reloc_str}, visited={list(res.waypoints_visited)}, "
+        f"photos={len(res.photos_saved)}, "
+        f"rth={res.returned_home} (home_err={res.home_error_m:.3f}m)"
+    )
+    if res.found_targets:
+        for mid, tgt in res.found_targets.items():
+            tx, ty, tz = tgt.world_xyz
+            print(
+                f"  Found ArUco ID:{mid} at ({tx:.2f}, {ty:.2f}, {tz:.2f})m "
+                f"({tgt.sightings} sightings, best_depth={tgt.best_depth_m:.2f}m)"
+            )
+    if res.drift_metrics is not None:
+        print(
+            f"  Drift vs GT: ATE RMSE={res.drift_metrics.ate_rmse_m:.4f}m, "
+            f"Yaw RMSE={res.drift_metrics.yaw_rmse_deg:.2f}deg"
+        )
+    if res.mission_map_png_path is not None:
+        print(f"Saved mission map PNG: {res.mission_map_png_path}")
+    if res.report_json_path is not None:
+        print(f"Saved mission report JSON: {res.report_json_path}")
     return 0
 
 
@@ -532,6 +709,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_pov_demo(args)
     if args.command == "explore":
         return _cmd_explore(args)
+    if args.command == "mission":
+        return _cmd_mission(args)
     if args.command == "colmap-verify":
         return _cmd_colmap_verify(args)
     parser.error(f"Unknown command: {args.command}")

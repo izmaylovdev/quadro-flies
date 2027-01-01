@@ -20,13 +20,20 @@ from quadro_flies.control.vacuum_explorer import (
 )
 from quadro_flies.envs.room_aviary import ObstacleBox, RoomAviary, RoomConfig
 from quadro_flies.mapping.colmap_export import ColmapExportConfig, ColmapExporter
+from quadro_flies.mapping.map_bundle import (
+    DEFAULT_LAYOUT_WAYPOINTS,
+    NamedWaypoint,
+    SavedKeyframe,
+    SlamMapBundle,
+    build_saved_keyframes_from_slam,
+)
 from quadro_flies.mapping.occupancy_grid import (
     FrontierCluster,
     OccupancyGrid,
     OccupancyGridConfig,
     yaw_from_quaternion,
 )
-from quadro_flies.mapping.pose_graph import wrap_angle
+from quadro_flies.mapping.pose_graph import Pose2D, wrap_angle
 from quadro_flies.mapping.slam_frontend import SlamConfig, VisualSlamSystem
 from quadro_flies.mapping.slam_metrics import (
     SlamDriftMetrics,
@@ -84,6 +91,7 @@ class ExploreResult:
     min_flight_z_m: float = 0.0
     voxel_ply_path: Path | None = None
     voxel_iso_png_path: Path | None = None
+    bundle_dir: Path | None = None
 
 
 def make_room_config(layout: str, episode_len_sec: float) -> RoomConfig:
@@ -332,6 +340,7 @@ def run_explore_demo(
     enable_3d: bool | None = None,
     voxel_resolution_m: float = 0.10,
     save_voxel_ply: str | Path | None = None,
+    save_bundle_dir: str | Path | None = None,
 ) -> ExploreResult:
     """Run autonomous frontier-based SLAM mapping with optional COLMAP export."""
     if pose_source not in ("slam", "vo", "gt"):
@@ -448,12 +457,24 @@ def run_explore_demo(
     trajectory_png_path: Path | None = None
     voxel_ply_path: Path | None = None
     voxel_iso_png_path: Path | None = None
+    bundle_dir: Path | None = None
     colmap_dir: Path | None = None
     imu_drift_rad_s = math.radians(float(imu_yaw_drift_deg_s))
     cam_offset_xy = (float(cam_cfg.offset_body[0]), float(cam_cfg.offset_body[1]))
     home_xy = (float(room_cfg.start_xyz[0]), float(room_cfg.start_xyz[1]))
     max_flight_z = float(room_cfg.start_xyz[2])
     min_flight_z = float(room_cfg.start_xyz[2])
+    bundle_dir: Path | None = None
+    gt_saved_kfs: list[SavedKeyframe] = []
+    gt_kf_helper: VisualSlamSystem | None = None
+    if save_bundle_dir is not None and slam is None:
+        gt_kf_helper = VisualSlamSystem(
+            config=SlamConfig(
+                enable_loop_closure=False,
+                vo_config=VOConfig(camera_offset_body=cam_cfg.offset_body),
+                grid_config=grid_cfg,
+            )
+        )
 
     def _save_map_snapshot(prefix: str | Path) -> tuple[Path, Path]:
         if voxel_grid is not None:
@@ -638,6 +659,35 @@ def run_explore_demo(
                 grid.update(frame, pitch_deg=camera.config.pitch_deg)
                 if voxel_grid is not None:
                     voxel_grid.update(frame, pitch_deg=camera.config.pitch_deg)
+                if gt_kf_helper is not None:
+                    cur_p2 = Pose2D(float(gt_pos[0]), float(gt_pos[1]), float(gt_yaw))
+                    prev_ok = not gt_saved_kfs
+                    if not prev_ok:
+                        last_k = gt_saved_kfs[-1]
+                        d_move = math.hypot(cur_p2.x - last_k.pose.x, cur_p2.y - last_k.pose.y)
+                        d_z = abs(float(gt_pos[2]) - last_k.z_m)
+                        d_yaw = abs(math.degrees(wrap_angle(cur_p2.yaw - last_k.pose.yaw)))
+                        prev_ok = d_move >= 0.25 or d_z >= 0.25 or d_yaw >= 20.0
+                    if prev_ok:
+                        gray = cv2.cvtColor(frame.rgb, cv2.COLOR_RGB2GRAY)
+                        orb_xy, orb_desc, orb_pts3d, orb_valid = (
+                            gt_kf_helper._extract_orb_features(
+                                gray=gray,
+                                depth_m=frame.depth_m,
+                                intrinsics=frame.intrinsics,
+                            )
+                        )
+                        gt_saved_kfs.append(
+                            SavedKeyframe(
+                                kf_id=len(gt_saved_kfs),
+                                pose=cur_p2,
+                                z_m=float(gt_pos[2]),
+                                orb_kp_xy=orb_xy,
+                                orb_desc=orb_desc,
+                                orb_pts3d_cam=orb_pts3d,
+                                orb_valid_3d=orb_valid,
+                            )
+                        )
                 drone_pos = gt_pos
                 drone_yaw = gt_yaw
 
@@ -965,6 +1015,32 @@ def run_explore_demo(
     if save_voxel_ply is not None and voxel_grid is not None and voxel_ply_path is None:
         voxel_ply_path = voxel_grid.export_ply(save_voxel_ply)
 
+    if save_bundle_dir is not None:
+        saved_kfs = (
+            build_saved_keyframes_from_slam(slam.keyframes)
+            if slam is not None
+            else gt_saved_kfs
+        )
+        default_wps = DEFAULT_LAYOUT_WAYPOINTS.get(
+            layout,
+            (NamedWaypoint("home", (home_xy[0], home_xy[1], float(room_cfg.start_xyz[2]))),),
+        )
+        wp_map = {wp.name: wp for wp in default_wps}
+        bundle = SlamMapBundle(
+            layout=layout,
+            home_xyz=(home_xy[0], home_xy[1], float(room_cfg.start_xyz[2])),
+            room_x_bounds=room_cfg.x_bounds,
+            room_y_bounds=room_cfg.y_bounds,
+            room_z_bounds=room_cfg.z_bounds,
+            grid=grid,
+            voxel_grid=voxel_grid,
+            keyframes=saved_kfs,
+            named_waypoints=wp_map,
+            camera_offset_body=cam_cfg.offset_body,
+            pitch_deg=camera.config.pitch_deg,
+        )
+        bundle_dir = bundle.save(save_bundle_dir)
+
     home_error_m = math.hypot(
         float(last_gt_pos[0]) - float(home_xy[0]),
         float(last_gt_pos[1]) - float(home_xy[1]),
@@ -995,4 +1071,5 @@ def run_explore_demo(
         min_flight_z_m=min_flight_z,
         voxel_ply_path=voxel_ply_path,
         voxel_iso_png_path=voxel_iso_png_path,
+        bundle_dir=bundle_dir,
     )
