@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,8 +11,13 @@ import numpy as np
 import pybullet as p
 from gym_pybullet_drones.envs.BaseRLAviary import BaseRLAviary
 from gym_pybullet_drones.utils.enums import ActionType, DroneModel, ObservationType
+from PIL import Image
 
-from quadro_flies.envs.textures import RoomTexturePaths, write_room_textures
+from quadro_flies.envs.textures import (
+    RoomTexturePaths,
+    generate_aruco_board_texture,
+    write_room_textures,
+)
 
 
 @dataclass(frozen=True)
@@ -24,6 +30,19 @@ class ObstacleBox:
 
 
 @dataclass(frozen=True)
+class ArucoMarkerSpec:
+    """Visual ArUco marker signboard spawned in the room for Search & Find missions."""
+
+    marker_id: int
+    position: tuple[float, float, float]
+    yaw_deg: float = 0.0
+    size_m: float = 0.42
+    thickness_m: float = 0.03
+    label: str = ""
+    flip_horizontal: bool = False
+
+
+@dataclass(frozen=True)
 class RoomConfig:
     """Configuration for the bounded indoor room navigation task."""
 
@@ -31,6 +50,7 @@ class RoomConfig:
     y_bounds: tuple[float, float] = (-2.5, 2.5)
     z_bounds: tuple[float, float] = (0.0, 2.5)
     start_xyz: tuple[float, float, float] = (-1.5, 0.0, 0.5)
+    start_yaw_rad: float = 0.0
     goal_xyz: tuple[float, float, float] = (1.5, 0.0, 1.0)
     goal_radius: float = 0.25
     terminate_on_goal: bool = True
@@ -45,6 +65,35 @@ class RoomConfig:
         ObstacleBox(position=(-0.3, 0.35, 1.0), half_extents=(0.15, 0.15, 1.0)),
         ObstacleBox(position=(0.5, -0.35, 1.0), half_extents=(0.15, 0.15, 1.0)),
     )
+    aruco_markers: tuple[ArucoMarkerSpec, ...] = ()
+
+
+def _write_signboard_obj(path: Path, half_thickness: float, half_size: float) -> Path:
+    """Write a double-sided vertical signboard OBJ with exact [0, 1]^2 UVs."""
+    ht = float(half_thickness)
+    hs = float(half_size)
+    obj_txt = (
+        f"v  {ht} -{hs} -{hs}\n"
+        f"v  {ht}  {hs} -{hs}\n"
+        f"v  {ht}  {hs}  {hs}\n"
+        f"v  {ht} -{hs}  {hs}\n"
+        f"v -{ht}  {hs} -{hs}\n"
+        f"v -{ht} -{hs} -{hs}\n"
+        f"v -{ht} -{hs}  {hs}\n"
+        f"v -{ht}  {hs}  {hs}\n"
+        "vt 0.0 0.0\n"
+        "vt 1.0 0.0\n"
+        "vt 1.0 1.0\n"
+        "vt 0.0 1.0\n"
+        "vn  1.0 0.0 0.0\n"
+        "vn -1.0 0.0 0.0\n"
+        "f 1/1/1 2/2/1 3/3/1\n"
+        "f 1/1/1 3/3/1 4/4/1\n"
+        "f 5/1/2 6/2/2 7/3/2\n"
+        "f 5/1/2 7/3/2 8/4/2\n"
+    )
+    path.write_text(obj_txt, encoding="utf-8")
+    return path
 
 
 class RoomAviary(BaseRLAviary):
@@ -65,24 +114,46 @@ class RoomAviary(BaseRLAviary):
         self.obstacle_ids: list[int] = []
         self.wall_ids: list[int] = []
         self.home_pad_ids: list[int] = []
+        self.aruco_marker_ids: list[int] = []
         self.goal_marker_id: int | None = None
         self._goal_xyz = np.array(self.config.goal_xyz, dtype=np.float64)
-        self._target_yaw: float = 0.0
+        self._target_yaw: float = float(self.config.start_yaw_rad)
 
         # Generate textures BEFORE super().__init__(), which triggers _addObstacles().
         self._tex_dir: tempfile.TemporaryDirectory[str] | None = None
         self._tex_paths: RoomTexturePaths | None = None
-        if self.config.enable_textures:
+        self._aruco_tex_paths: list[Path] = []
+        self._aruco_obj_paths: list[Path] = []
+        if self.config.enable_textures or self.config.aruco_markers:
             self._tex_dir = tempfile.TemporaryDirectory(prefix="quadro_flies_tex_")
+        if self.config.enable_textures and self._tex_dir is not None:
             self._tex_paths = write_room_textures(
                 Path(self._tex_dir.name),
                 num_obstacles=max(1, len(self.config.obstacles)),
             )
+        if self.config.aruco_markers and self._tex_dir is not None:
+            for idx, spec in enumerate(self.config.aruco_markers):
+                aruco_path = Path(self._tex_dir.name) / f"aruco_{idx}_{spec.marker_id}.png"
+                aruco_rgb = generate_aruco_board_texture(
+                    marker_id=spec.marker_id,
+                    size=256,
+                    flip_horizontal=spec.flip_horizontal,
+                )
+                Image.fromarray(aruco_rgb).save(aruco_path)
+                self._aruco_tex_paths.append(aruco_path)
+                obj_path = Path(self._tex_dir.name) / f"aruco_{idx}.obj"
+                _write_signboard_obj(
+                    obj_path,
+                    half_thickness=float(spec.thickness_m) * 0.5,
+                    half_size=float(spec.size_m) * 0.5,
+                )
+                self._aruco_obj_paths.append(obj_path)
 
         super().__init__(
             drone_model=drone_model,
             num_drones=1,
             initial_xyzs=np.array([self.config.start_xyz], dtype=np.float64),
+            initial_rpys=np.array([[0.0, 0.0, float(self.config.start_yaw_rad)]], dtype=np.float64),
             pyb_freq=pyb_freq,
             ctrl_freq=ctrl_freq,
             gui=gui,
@@ -134,6 +205,7 @@ class RoomAviary(BaseRLAviary):
         self.obstacle_ids = []
         self.wall_ids = []
         self.home_pad_ids = []
+        self.aruco_marker_ids = []
 
         # Reload texture IDs on every reset because BaseAviary.reset() calls
         # p.resetSimulation(), which invalidates previously loaded texture IDs.
@@ -240,6 +312,36 @@ class RoomAviary(BaseRLAviary):
             basePosition=self.config.goal_xyz,
             physicsClientId=self.CLIENT,
         )
+
+        # Spawn optional visual ArUco marker signboards (double-sided mesh, non-colliding).
+        for idx, spec in enumerate(self.config.aruco_markers):
+            if idx >= len(self._aruco_obj_paths):
+                continue
+            vis_id = p.createVisualShape(
+                p.GEOM_MESH,
+                fileName=str(self._aruco_obj_paths[idx]),
+                rgbaColor=(1.0, 1.0, 1.0, 1.0),
+                physicsClientId=self.CLIENT,
+            )
+            orn = p.getQuaternionFromEuler([0.0, 0.0, math.radians(float(spec.yaw_deg))])
+            body_id = p.createMultiBody(
+                baseMass=0.0,
+                baseCollisionShapeIndex=-1,
+                baseVisualShapeIndex=vis_id,
+                basePosition=spec.position,
+                baseOrientation=orn,
+                physicsClientId=self.CLIENT,
+            )
+            if idx < len(self._aruco_tex_paths):
+                tex_id = p.loadTexture(str(self._aruco_tex_paths[idx]), physicsClientId=self.CLIENT)
+                p.changeVisualShape(
+                    body_id,
+                    -1,
+                    rgbaColor=(1.0, 1.0, 1.0, 1.0),
+                    textureUniqueId=tex_id,
+                    physicsClientId=self.CLIENT,
+                )
+            self.aruco_marker_ids.append(body_id)
 
     def _spawn_walls(self, wall_tex_ids: list[int] | None) -> None:
         """Spawn 4 perimeter walls whose inner faces align with room bounds."""
