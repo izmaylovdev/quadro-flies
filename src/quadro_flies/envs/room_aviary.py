@@ -43,6 +43,60 @@ class ArucoMarkerSpec:
 
 
 @dataclass(frozen=True)
+class DynamicObstacleSpec:
+    """Kinematic moving obstacle patrolling along waypoints in ping-pong order."""
+
+    name: str
+    waypoints: tuple[tuple[float, float, float], ...]
+    half_extents: tuple[float, float, float] = (0.14, 0.14, 0.80)
+    speed_m_s: float = 0.38
+    rgba: tuple[float, float, float, float] = (0.85, 0.30, 0.78, 1.0)
+    start_phase: float = 0.0
+
+
+def _eval_dynamic_position(
+    spec: DynamicObstacleSpec,
+    elapsed_sec: float,
+) -> tuple[float, float, float]:
+    """Compute world position for a ping-pong piecewise-linear moving obstacle."""
+    pts = spec.waypoints
+    if not pts:
+        return (0.0, 0.0, 0.0)
+    if len(pts) == 1 or spec.speed_m_s <= 0.0:
+        return (float(pts[0][0]), float(pts[0][1]), float(pts[0][2]))
+
+    seg_lens: list[float] = []
+    total_len = 0.0
+    for i in range(len(pts) - 1):
+        p0 = pts[i]
+        p1 = pts[i + 1]
+        d = math.sqrt((p1[0] - p0[0]) ** 2 + (p1[1] - p0[1]) ** 2 + (p1[2] - p0[2]) ** 2)
+        seg_lens.append(d)
+        total_len += d
+    if total_len <= 1e-6:
+        return (float(pts[0][0]), float(pts[0][1]), float(pts[0][2]))
+
+    cycle = 2.0 * total_len
+    s = (float(spec.start_phase) * cycle + float(elapsed_sec) * float(spec.speed_m_s)) % cycle
+    if s > total_len:
+        s = cycle - s
+
+    acc = 0.0
+    for i, seg_d in enumerate(seg_lens):
+        if s <= acc + seg_d or i == len(seg_lens) - 1:
+            t = 0.0 if seg_d <= 1e-6 else max(0.0, min(1.0, (s - acc) / seg_d))
+            p0 = pts[i]
+            p1 = pts[i + 1]
+            return (
+                float(p0[0] + t * (p1[0] - p0[0])),
+                float(p0[1] + t * (p1[1] - p0[1])),
+                float(p0[2] + t * (p1[2] - p0[2])),
+            )
+        acc += seg_d
+    return (float(pts[-1][0]), float(pts[-1][1]), float(pts[-1][2]))
+
+
+@dataclass(frozen=True)
 class RoomConfig:
     """Configuration for the bounded indoor room navigation task."""
 
@@ -66,6 +120,7 @@ class RoomConfig:
         ObstacleBox(position=(0.5, -0.35, 1.0), half_extents=(0.15, 0.15, 1.0)),
     )
     aruco_markers: tuple[ArucoMarkerSpec, ...] = ()
+    dynamic_obstacles: tuple[DynamicObstacleSpec, ...] = ()
 
 
 def _write_signboard_obj(path: Path, half_thickness: float, half_size: float) -> Path:
@@ -112,6 +167,9 @@ class RoomAviary(BaseRLAviary):
     ) -> None:
         self.config = config or RoomConfig()
         self.obstacle_ids: list[int] = []
+        self.dynamic_obstacle_ids: list[int] = []
+        self._dyn_elapsed_sec: float = 0.0
+        self._dyn_positions: list[tuple[float, float, float]] = []
         self.wall_ids: list[int] = []
         self.home_pad_ids: list[int] = []
         self.aruco_marker_ids: list[int] = []
@@ -166,12 +224,74 @@ class RoomAviary(BaseRLAviary):
         """Set the desired heading (radians) used by ``ActionType.VEL`` heading hold."""
         self._target_yaw = float(yaw_rad)
 
+    def get_dynamic_obstacle_positions(self) -> list[tuple[str, tuple[float, float, float]]]:
+        """Return ``(name, (x, y, z))`` for all kinematic moving obstacles."""
+        return [
+            (spec.name, self._dyn_positions[i])
+            for i, spec in enumerate(self.config.dynamic_obstacles)
+            if i < len(self._dyn_positions)
+        ]
+
+    def read_proximity_ring(
+        self,
+        max_range_m: float = 2.0,
+    ) -> tuple[float, float, float, float]:
+        """Simulate a 4-way Multi-Ranger ToF ring: ``(front, left, back, right)`` meters."""
+        state = self._getDroneStateVector(0)
+        pos = state[0:3]
+        _, _, yaw = p.getEulerFromQuaternion(state[3:7])
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        start_r = 0.10
+        end_r = max(start_r + 0.05, float(max_range_m))
+        # Body axes: +X front, +Y left, -X back, -Y right.
+        dirs_body = ((1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0))
+        ray_from: list[list[float]] = []
+        ray_to: list[list[float]] = []
+        for dx_b, dy_b in dirs_body:
+            wx = cy * dx_b - sy * dy_b
+            wy = sy * dx_b + cy * dy_b
+            ray_from.append(
+                [float(pos[0]) + start_r * wx, float(pos[1]) + start_r * wy, float(pos[2])]
+            )
+            ray_to.append(
+                [float(pos[0]) + end_r * wx, float(pos[1]) + end_r * wy, float(pos[2])]
+            )
+        results = p.rayTestBatch(ray_from, ray_to, physicsClientId=self.CLIENT)
+        dists: list[float] = []
+        span = end_r - start_r
+        for res in results:
+            hit_uid = int(res[0])
+            frac = float(res[2])
+            if hit_uid >= 0 and 0.0 <= frac <= 1.0:
+                dists.append(start_r + frac * span)
+            else:
+                dists.append(float(end_r))
+        return (dists[0], dists[1], dists[2], dists[3])
+
+    def step(self, action: np.ndarray):
+        """Advance dynamic obstacles along their patrol paths before physics step."""
+        if self.dynamic_obstacle_ids:
+            self._dyn_elapsed_sec += float(self.CTRL_TIMESTEP)
+            for idx, (spec, body_id) in enumerate(
+                zip(self.config.dynamic_obstacles, self.dynamic_obstacle_ids, strict=False)
+            ):
+                pos = _eval_dynamic_position(spec, self._dyn_elapsed_sec)
+                self._dyn_positions[idx] = pos
+                p.resetBasePositionAndOrientation(
+                    body_id,
+                    pos,
+                    (0.0, 0.0, 0.0, 1.0),
+                    physicsClientId=self.CLIENT,
+                )
+        return super().step(action)
+
     def reset(
         self,
         seed: int | None = None,
         options: dict | None = None,
     ) -> tuple[np.ndarray, dict[str, float | bool]]:
         self._target_yaw = 0.0
+        self._dyn_elapsed_sec = 0.0
         obs, info = super().reset(seed=seed, options=options)
         self._target_yaw = float(self.INIT_RPYS[0, 2])
         return obs, info
@@ -203,6 +323,9 @@ class RoomAviary(BaseRLAviary):
     def _addObstacles(self) -> None:
         """Spawn static obstacles, perimeter walls, textures, and goal marker."""
         self.obstacle_ids = []
+        self.dynamic_obstacle_ids = []
+        self._dyn_elapsed_sec = 0.0
+        self._dyn_positions = []
         self.wall_ids = []
         self.home_pad_ids = []
         self.aruco_marker_ids = []
@@ -261,6 +384,29 @@ class RoomAviary(BaseRLAviary):
                     physicsClientId=self.CLIENT,
                 )
             self.obstacle_ids.append(body_id)
+
+        for spec in self.config.dynamic_obstacles:
+            init_pos = _eval_dynamic_position(spec, 0.0)
+            col_id = p.createCollisionShape(
+                p.GEOM_BOX,
+                halfExtents=spec.half_extents,
+                physicsClientId=self.CLIENT,
+            )
+            vis_id = p.createVisualShape(
+                p.GEOM_BOX,
+                halfExtents=spec.half_extents,
+                rgbaColor=spec.rgba,
+                physicsClientId=self.CLIENT,
+            )
+            dyn_id = p.createMultiBody(
+                baseMass=0.0,
+                baseCollisionShapeIndex=col_id,
+                baseVisualShapeIndex=vis_id,
+                basePosition=init_pos,
+                physicsClientId=self.CLIENT,
+            )
+            self.dynamic_obstacle_ids.append(dyn_id)
+            self._dyn_positions.append(init_pos)
 
         if self.config.include_walls:
             self._spawn_walls(wall_tex_ids=wall_tex_ids)
@@ -414,7 +560,7 @@ class RoomAviary(BaseRLAviary):
 
     def _has_collision(self) -> bool:
         drone_id = int(self.DRONE_IDS[0])
-        for body_id in (*self.obstacle_ids, *self.wall_ids):
+        for body_id in (*self.obstacle_ids, *self.dynamic_obstacle_ids, *self.wall_ids):
             contacts = p.getContactPoints(
                 bodyA=drone_id,
                 bodyB=body_id,

@@ -81,13 +81,14 @@ def _sample_clean_depths(
         y0 = max(0, v - 1)
         y1 = min(h, v + 2)
         patch = depth_m[y0:y1, x0:x1]
-        if not np.all(np.isfinite(patch)):
+        finite = patch[np.isfinite(patch)]
+        if finite.size < 5:
             continue
-        p_min = float(np.min(patch))
-        p_max = float(np.max(patch))
+        p_min = float(np.min(finite))
+        p_max = float(np.max(finite))
         if (p_max - p_min) > max_jump_m:
             continue
-        med = float(np.median(patch))
+        med = float(np.median(finite))
         if min_depth_m <= med <= max_depth_m:
             depths[i] = med
             valid[i] = True
@@ -165,6 +166,8 @@ class VOEstimate:
     num_inliers: int
     used_fallback: bool
     promoted_ref_kf: bool
+    yaw_from_vision: bool = False
+    visual_yaw: float | None = None
 
 
 class RGBDVisualOdometry:
@@ -393,6 +396,8 @@ class RGBDVisualOdometry:
         num_tracked = int(len(surviving_curr_pts))
         num_inliers = 0
         used_fallback = False
+        yaw_from_vision = False
+        visual_yaw: float | None = None
 
         yaw_imu = wrap_angle(self._drone_yaw + float(imu_delta_yaw))
         r_wb_imu = _euler_to_rot_matrix(roll_rad, pitch_rad, yaw_imu)
@@ -442,6 +447,20 @@ class RGBDVisualOdometry:
                         self._drone_yaw = yaw_imu
                         num_inliers = cand_inliers
                         accepted = True
+                        # 2D horizontal Kabsch visual yaw from RGB-D inliers (IMU-independent)
+                        # for online EKF gyro-bias observability between loop closures.
+                        p_ref_b = surviving_ref3d[v_curr][inl_mask] @ r_bc.T
+                        p_cur_b = p_curr3d[inl_mask] @ r_bc.T
+                        a_xy = p_ref_b[:, :2] - np.mean(p_ref_b[:, :2], axis=0)
+                        b_xy = p_cur_b[:, :2] - np.mean(p_cur_b[:, :2], axis=0)
+                        numer = float(np.sum(a_xy[:, 1] * b_xy[:, 0] - a_xy[:, 0] * b_xy[:, 1]))
+                        denom = float(np.sum(a_xy[:, 0] * b_xy[:, 0] + a_xy[:, 1] * b_xy[:, 1]))
+                        if (numer * numer + denom * denom) > 1e-4:
+                            vis_yaw_cand = wrap_angle(
+                                self._ref_drone_yaw + math.atan2(numer, denom)
+                            )
+                            if abs(wrap_angle(vis_yaw_cand - yaw_imu)) <= math.radians(12.0):
+                                visual_yaw = vis_yaw_cand
 
         # Secondary fallback: 2D-to-3D PnP-RANSAC (gated against IMU yaw).
         if not accepted and num_tracked >= max(6, cfg.min_pnp_inliers):
@@ -503,6 +522,8 @@ class RGBDVisualOdometry:
                         )
                         self._drone_yaw = est_yaw
                         accepted = True
+                        yaw_from_vision = True
+                        visual_yaw = yaw_pnp
 
         if not accepted:
             used_fallback = True
@@ -545,4 +566,6 @@ class RGBDVisualOdometry:
             num_inliers=num_inliers,
             used_fallback=used_fallback,
             promoted_ref_kf=should_promote,
+            yaw_from_vision=yaw_from_vision,
+            visual_yaw=visual_yaw,
         )

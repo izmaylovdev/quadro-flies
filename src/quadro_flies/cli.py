@@ -243,6 +243,37 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional directory to save a persistent SLAM map bundle for missions.",
     )
+    explore_parser.add_argument(
+        "--sensor-noise",
+        choices=("none", "realistic", "harsh"),
+        default="none",
+        help="Optional sensor noise & dropout preset (default: none).",
+    )
+    ekf_group = explore_parser.add_mutually_exclusive_group()
+    ekf_group.add_argument(
+        "--ekf",
+        dest="enable_ekf",
+        action="store_true",
+        default=None,
+        help="Enable 9-state EKF state estimation (auto-on when --sensor-noise != none).",
+    )
+    ekf_group.add_argument(
+        "--no-ekf",
+        dest="enable_ekf",
+        action="store_false",
+        help="Disable EKF state estimation.",
+    )
+    explore_parser.add_argument(
+        "--battery-sec",
+        type=float,
+        default=240.0,
+        help="Simulated battery hover capacity in seconds (0 disables; default: 240.0).",
+    )
+    explore_parser.add_argument(
+        "--dynamic-obstacles",
+        action="store_true",
+        help="Spawn moving obstacles with reactive avoidance and ghost-wall clearing.",
+    )
 
     mission_parser = subparsers.add_parser(
         "mission",
@@ -342,6 +373,37 @@ def _build_parser() -> argparse.ArgumentParser:
         "--no-rth",
         action="store_true",
         help="Disable automatic Return-to-Home docking at mission completion.",
+    )
+    mission_parser.add_argument(
+        "--sensor-noise",
+        choices=("none", "realistic", "harsh"),
+        default="none",
+        help="Optional sensor noise & dropout preset (default: none).",
+    )
+    m_ekf_group = mission_parser.add_mutually_exclusive_group()
+    m_ekf_group.add_argument(
+        "--ekf",
+        dest="enable_ekf",
+        action="store_true",
+        default=None,
+        help="Enable 9-state EKF state estimation (auto-on when --sensor-noise != none).",
+    )
+    m_ekf_group.add_argument(
+        "--no-ekf",
+        dest="enable_ekf",
+        action="store_false",
+        help="Disable EKF state estimation.",
+    )
+    mission_parser.add_argument(
+        "--battery-sec",
+        type=float,
+        default=240.0,
+        help="Simulated battery hover capacity in seconds (0 disables; default: 240.0).",
+    )
+    mission_parser.add_argument(
+        "--dynamic-obstacles",
+        action="store_true",
+        help="Spawn moving obstacles with reactive avoidance and ghost-wall clearing.",
     )
 
     colmap_parser = subparsers.add_parser(
@@ -520,21 +582,30 @@ def _cmd_explore(args: argparse.Namespace) -> int:
         voxel_resolution_m=args.voxel_resolution,
         save_voxel_ply=args.save_voxel_ply,
         save_bundle_dir=args.save_bundle,
+        sensor_noise=args.sensor_noise,
+        enable_ekf=args.enable_ekf,
+        battery_hover_sec=args.battery_sec,
+        dynamic_obstacles=args.dynamic_obstacles,
     )
     home_err_str = f"{result.home_error_m:.3f}m" if result.home_error_m is not None else "n/a"
+    ekf_tag = "+EKF" if result.ekf_enabled else ""
     print(
-        f"Explore finished [{result.pose_source.upper()}]: frames={result.total_frames}, "
+        f"Explore finished [{result.pose_source.upper()}{ekf_tag}]: frames={result.total_frames}, "
         f"state={result.final_state.value}, "
         f"coverage={result.coverage_ratio * 100:.1f}%, "
         f"collisions={result.collisions}, "
         f"completed={result.completed}, "
         f"rth={result.returned_home} (home_err={home_err_str}), "
+        f"bat={result.battery_remaining_pct:.1f}% "
+        f"(low_rth={result.low_battery_rth_triggered}), "
         f"max_z={result.max_flight_z_m:.2f}m, "
         f"low_obs={result.low_obstacle_cells}, "
         f"slam_kf={result.slam_keyframes}, "
         f"loops={result.loop_closures}, "
         f"keyframes={result.keyframes_exported}"
     )
+    if result.ekf_enabled:
+        print(f"  EKF gyro bias estimate: {result.ekf_final_gyro_bias_deg_s:+.2f} deg/s")
     if result.drift_metrics is not None:
         dm = result.drift_metrics
         print(
@@ -596,6 +667,10 @@ def _cmd_mission(args: argparse.Namespace) -> int:
         enable_rth=not args.no_rth,
         output_dir=args.output_dir,
         wait_on_finish=not args.no_wait,
+        sensor_noise=args.sensor_noise,
+        enable_ekf=args.enable_ekf,
+        battery_hover_sec=args.battery_sec,
+        dynamic_obstacles=args.dynamic_obstacles,
     )
     reloc_str = "n/a"
     if res.kidnapped:
@@ -607,12 +682,14 @@ def _cmd_mission(args: argparse.Namespace) -> int:
             )
         else:
             reloc_str = "FAILED"
+    ekf_tag = "+EKF" if res.ekf_enabled else ""
     print(
-        f"Mission finished [{res.mission_type.value.upper()} / {res.layout}]: "
+        f"Mission finished [{res.mission_type.value.upper()}{ekf_tag} / {res.layout}]: "
         f"state={res.final_state.value}, completed={res.completed}, "
         f"frames={res.total_frames}, collisions={res.collisions}, "
         f"reloc={reloc_str}, visited={list(res.waypoints_visited)}, "
         f"photos={len(res.photos_saved)}, "
+        f"bat={res.battery_remaining_pct:.1f}% (low_rth={res.low_battery_rth_triggered}), "
         f"rth={res.returned_home} (home_err={res.home_error_m:.3f}m)"
     )
     if res.found_targets:
