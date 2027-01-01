@@ -1,4 +1,4 @@
-"""Regression tests for bugs found while reviewing the milestone 3-7 stack."""
+"""Regression tests for bugs found while reviewing the milestone 3-8 stack."""
 
 from __future__ import annotations
 
@@ -15,11 +15,66 @@ from quadro_flies.control.mission_controller import (
 from quadro_flies.control.vacuum_explorer import VacuumExplorer
 from quadro_flies.mapping.map_bundle import NamedWaypoint
 from quadro_flies.mapping.occupancy_grid import OccupancyGrid
+from quadro_flies.mapping.pose_graph import Pose2D
+from quadro_flies.mapping.slam_frontend import LoopClosureEvent, VisualSlamSystem
+from quadro_flies.mapping.visual_odometry import VOEstimate
 from quadro_flies.sim import explore_demo
 
 DT = 1.0 / 30.0
 CLEAR = SimpleNamespace(depth_m=np.full((60, 80), 3.0))
 BLOCKED = SimpleNamespace(depth_m=np.full((60, 80), 0.4))
+
+
+class _ScriptedVO:
+    """Moves 0.3 m forward per tick and honours pose corrections."""
+
+    def __init__(self) -> None:
+        self.x, self.y, self.yaw = 0.0, 0.0, 0.0
+
+    def update(self, **_: object) -> VOEstimate:
+        self.x += 0.3 * np.cos(self.yaw)
+        self.y += 0.3 * np.sin(self.yaw)
+        return VOEstimate(
+            drone_pos=np.array([self.x, self.y, 1.0]),
+            drone_yaw=self.yaw,
+            camera_pos=np.zeros(3),
+            camera_quat=np.array([0.0, 0.0, 0.0, 1.0]),
+            num_tracked=50,
+            num_inliers=50,
+            used_fallback=False,
+            promoted_ref_kf=False,
+        )
+
+    def apply_pose_correction(self, x: float, y: float, yaw: float) -> None:
+        self.x, self.y, self.yaw = x, y, yaw
+
+
+def test_odometry_edge_after_loop_closure_excludes_correction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    slam = VisualSlamSystem()
+    slam.vo = _ScriptedVO()
+
+    def _detect(new_kf, **_: object) -> LoopClosureEvent | None:
+        if new_kf.kf_id != 10:
+            return None
+        return LoopClosureEvent(0, 10, 50, Pose2D(new_kf.pose.x, new_kf.pose.y + 0.5, 0.1))
+
+    monkeypatch.setattr(slam, "_detect_loop_closure", _detect)
+    for _ in range(13):
+        slam.step(
+            rgb=np.zeros((60, 80, 3), np.uint8),
+            depth_m=np.full((60, 80), 2.0, np.float32),
+            intrinsics=np.array([[57.0, 0.0, 40.0], [0.0, 57.0, 30.0], [0.0, 0.0, 1.0]]),
+            imu_delta_yaw=0.0,
+            baro_z=1.0,
+        )
+    assert len(slam.loop_events) == 1
+    odom = [e for e in slam.pose_graph.edges if not e.is_loop]
+    assert len(odom) == 12
+    for edge in odom:
+        m = edge.measurement
+        assert (m.x, m.y, m.yaw) == pytest.approx((0.3, 0.0, 0.0), abs=1e-6)
 
 
 def _controller() -> tuple[MissionController, OccupancyGrid]:
