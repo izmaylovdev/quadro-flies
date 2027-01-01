@@ -888,7 +888,7 @@ def run_explore_demo(
                     desired_manual_yaw = drone_yaw
                     current_manual_yaw = drone_yaw
                     if not manual_mode:
-                        explorer.reset(initial_yaw=drone_yaw)
+                        explorer.reset(initial_yaw=drone_yaw, home_xy=home_xy)
                         explorer.state = ExplorerState.PLAN_FRONTIER
                 elif save_now:
                     snap_prefix = save_map_prefix or Path("slam_map_snapshot")
