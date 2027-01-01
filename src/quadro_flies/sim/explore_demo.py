@@ -26,6 +26,14 @@ from quadro_flies.mapping.occupancy_grid import (
     OccupancyGridConfig,
     yaw_from_quaternion,
 )
+from quadro_flies.mapping.pose_graph import wrap_angle
+from quadro_flies.mapping.slam_frontend import SlamConfig, VisualSlamSystem
+from quadro_flies.mapping.slam_metrics import (
+    SlamDriftMetrics,
+    compute_slam_drift_metrics,
+    render_slam_drift_plot,
+)
+from quadro_flies.mapping.visual_odometry import VOConfig
 from quadro_flies.sensors.pov_camera import CameraConfig, DronePOVCamera
 from quadro_flies.sim.pov_demo import (
     INNER_PID_FREQ,
@@ -58,6 +66,11 @@ class ExploreResult:
     map_png_path: Path | None
     map_npz_path: Path | None
     colmap_dir: Path | None
+    pose_source: str = "slam"
+    drift_metrics: SlamDriftMetrics | None = None
+    slam_keyframes: int = 0
+    loop_closures: int = 0
+    trajectory_png_path: Path | None = None
 
 
 def make_room_config(layout: str, episode_len_sec: float) -> RoomConfig:
@@ -108,6 +121,12 @@ def render_explore_dashboard(
     robot_radius_m: float = 0.28,
     fov_deg: float = 70.0,
     panel_height: int = 480,
+    pose_source_label: str = "GT",
+    ate_live_m: float | None = None,
+    loop_closures: int = 0,
+    gt_trail_world: Sequence[tuple[float, float]] = (),
+    gt_drone_pos: np.ndarray | None = None,
+    loop_closure_segments: Sequence[tuple[tuple[float, float], tuple[float, float]]] = (),
 ) -> np.ndarray:
     """Compose a side-by-side RGB dashboard: POV + Optical Flow | 2D SLAM Map."""
     left_raw = render_flow_overlay(
@@ -129,6 +148,9 @@ def render_explore_dashboard(
         robot_radius_m=robot_radius_m,
         fov_deg=fov_deg,
         size_px=panel_height,
+        gt_trail_world=gt_trail_world,
+        gt_drone_pos=gt_drone_pos,
+        loop_closure_segments=loop_closure_segments,
     )
 
     body = np.hstack([left, right])
@@ -136,16 +158,20 @@ def render_explore_dashboard(
 
     header = np.full((34, total_w, 3), (28, 32, 38), dtype=np.uint8)
     header_txt = (
-        f"Mode: {mode_label} | State: {state_label} | "
-        f"Coverage: {coverage_ratio * 100:5.1f}% | "
-        f"Ahead: {ahead_depth_m:4.2f}m | Keyframes: {keyframes_exported}"
+        f"Mode: {mode_label} [{pose_source_label}] | State: {state_label} | "
+        f"Cov: {coverage_ratio * 100:5.1f}% | "
+        f"Ahead: {ahead_depth_m:4.2f}m"
     )
+    if ate_live_m is not None:
+        header_txt += f" | ATE: {ate_live_m:.3f}m | Loops: {loop_closures}"
+    else:
+        header_txt += f" | KF: {keyframes_exported}"
     cv2.putText(
         header,
         header_txt,
         (12, 23),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.55,
+        0.52,
         (235, 240, 245),
         1,
         cv2.LINE_AA,
@@ -182,8 +208,16 @@ def run_explore_demo(
     export_colmap_dir: str | Path | None = None,
     wait_on_finish: bool = True,
     stabilize_horizon: bool = True,
+    pose_source: str = "slam",
+    imu_yaw_drift_deg_s: float = 0.0,
+    vo_config: VOConfig | None = None,
+    slam_config: SlamConfig | None = None,
 ) -> ExploreResult:
     """Run autonomous frontier-based SLAM mapping with optional COLMAP export."""
+    if pose_source not in ("slam", "vo", "gt"):
+        raise ValueError(
+            f"Unknown pose_source {pose_source!r}; expected 'slam', 'vo', or 'gt'."
+        )
     speed_scale = float(np.clip(speed_scale, 0.1, 1.0))
     episode_len_sec = 3600.0 if (gui and wait_on_finish) else max(60.0, duration_sec + 15.0)
     room_cfg = make_room_config(layout=layout, episode_len_sec=episode_len_sec)
@@ -210,6 +244,37 @@ def run_explore_demo(
     )
     explorer = VacuumExplorer(config=explorer_cfg)
 
+    slam: VisualSlamSystem | None = None
+    if pose_source in ("slam", "vo"):
+        eff_vo_cfg = vo_config or VOConfig(camera_offset_body=cam_cfg.offset_body)
+        if slam_config is None:
+            eff_slam_cfg = SlamConfig(
+                enable_loop_closure=(pose_source == "slam"),
+                vo_config=eff_vo_cfg,
+                grid_config=grid_cfg,
+            )
+        else:
+            eff_slam_cfg = SlamConfig(
+                enable_loop_closure=(pose_source == "slam") and slam_config.enable_loop_closure,
+                kf_min_translation_m=slam_config.kf_min_translation_m,
+                kf_min_rotation_deg=slam_config.kf_min_rotation_deg,
+                max_keyframes=slam_config.max_keyframes,
+                orb_nfeatures=slam_config.orb_nfeatures,
+                lowe_ratio=slam_config.lowe_ratio,
+                loop_min_kf_gap=slam_config.loop_min_kf_gap,
+                loop_search_radius_m=slam_config.loop_search_radius_m,
+                loop_min_matches=slam_config.loop_min_matches,
+                loop_min_inliers=slam_config.loop_min_inliers,
+                loop_min_inlier_ratio=slam_config.loop_min_inlier_ratio,
+                loop_max_rel_dist_m=slam_config.loop_max_rel_dist_m,
+                loop_max_tilt_deg=slam_config.loop_max_tilt_deg,
+                loop_max_dz_m=slam_config.loop_max_dz_m,
+                loop_cooldown_kfs=slam_config.loop_cooldown_kfs,
+                vo_config=eff_vo_cfg,
+                grid_config=grid_cfg,
+            )
+        slam = VisualSlamSystem(config=eff_slam_cfg)
+
     exporter: ColmapExporter | None = None
     if export_colmap_dir is not None:
         exporter = ColmapExporter(
@@ -229,12 +294,41 @@ def run_explore_demo(
     last_coverage = 0.0
     last_pos = np.array(room_cfg.start_xyz, dtype=np.float64)
     last_yaw = 0.0
+    last_gt_pos = np.array(room_cfg.start_xyz, dtype=np.float64)
     trail: list[tuple[float, float]] = []
+    gt_trail: list[tuple[float, float]] = []
+    est_history: list[tuple[float, float, float]] = []
+    gt_history: list[tuple[float, float, float]] = []
     map_png_path: Path | None = None
     map_npz_path: Path | None = None
+    trajectory_png_path: Path | None = None
     colmap_dir: Path | None = None
+    imu_drift_rad_s = math.radians(float(imu_yaw_drift_deg_s))
+    cam_offset_xy = (float(cam_cfg.offset_body[0]), float(cam_cfg.offset_body[1]))
 
     def _save_map_snapshot(prefix: str | Path) -> tuple[Path, Path]:
+        if slam is not None:
+            pref = Path(prefix)
+            pref.parent.mkdir(parents=True, exist_ok=True)
+            png_path = pref.with_suffix(".png")
+            npz_path = pref.with_suffix(".npz")
+            rgb = grid.render_map(
+                drone_pos=last_pos,
+                drone_yaw=last_yaw,
+                trail_world=trail,
+                gt_trail_world=gt_trail,
+                gt_drone_pos=last_gt_pos,
+                loop_closure_segments=slam.loop_closure_segments(),
+            )
+            cv2.imwrite(str(png_path), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+            np.savez_compressed(
+                npz_path,
+                log_odds=grid.log_odds,
+                x_bounds=np.array(grid.config.x_bounds, dtype=np.float64),
+                y_bounds=np.array(grid.config.y_bounds, dtype=np.float64),
+                resolution_m=np.array([grid.resolution], dtype=np.float64),
+            )
+            return png_path, npz_path
         return grid.save(
             prefix,
             drone_pos=last_pos,
@@ -247,10 +341,16 @@ def run_explore_demo(
         detector.reset()
         grid.reset()
         state = env._getDroneStateVector(0)
-        last_yaw = yaw_from_quaternion(state[3:7])
-        last_pos = state[0:3].copy()
-        explorer.reset(initial_yaw=last_yaw)
-        env.set_target_yaw(last_yaw)
+        init_gt_yaw = yaw_from_quaternion(state[3:7])
+        init_gt_pos = state[0:3].copy()
+        last_yaw = init_gt_yaw
+        last_pos = init_gt_pos.copy()
+        last_gt_pos = init_gt_pos.copy()
+        prev_gt_yaw = init_gt_yaw
+        if slam is not None:
+            slam.reset(initial_pos=init_gt_pos, initial_yaw=init_gt_yaw)
+        explorer.reset(initial_yaw=init_gt_yaw)
+        env.set_target_yaw(init_gt_yaw)
 
         display_flow: np.ndarray | None = None
         start_time = time.time()
@@ -287,20 +387,68 @@ def run_explore_demo(
 
             # Execute one outer vision cycle (4 inner PID substeps at 120 Hz).
             state = env._getDroneStateVector(0)
-            drone_pos = state[0:3]
-            drone_quat = state[3:7]
-            drone_yaw = yaw_from_quaternion(drone_quat)
-            last_pos = drone_pos.copy()
-            last_yaw = drone_yaw
+            gt_pos = state[0:3]
+            gt_quat = state[3:7]
+            gt_yaw = yaw_from_quaternion(gt_quat)
+            last_gt_pos = gt_pos.copy()
 
             frame = camera.capture(
                 physics_client_id=env.CLIENT,
-                drone_pos=drone_pos,
-                drone_quat=drone_quat,
+                drone_pos=gt_pos,
+                drone_quat=gt_quat,
                 timestamp_sec=vision_step * vision_dt,
                 use_hardware_opengl=False,
             )
-            grid.update(frame, pitch_deg=camera.config.pitch_deg)
+
+            loop_closed_now = False
+            if slam is not None:
+                imu_dyaw = (
+                    0.0
+                    if vision_step == 0
+                    else wrap_angle(gt_yaw - prev_gt_yaw) + imu_drift_rad_s * vision_dt
+                )
+                prev_gt_yaw = gt_yaw
+                slam_res = slam.step(
+                    rgb=frame.rgb,
+                    depth_m=frame.depth_m,
+                    intrinsics=frame.intrinsics,
+                    imu_delta_yaw=imu_dyaw,
+                    baro_z=float(gt_pos[2]),
+                    timestamp_sec=vision_step * vision_dt,
+                    pitch_deg=camera.config.pitch_deg,
+                )
+                est_pos = slam_res.drone_pos
+                est_yaw = slam_res.drone_yaw
+                loop_closed_now = slam_res.loop_closed
+                if loop_closed_now:
+                    grid.rebuild_from_keyframes(
+                        slam.keyframes,
+                        camera_offset_xy=cam_offset_xy,
+                    )
+                    trail = slam.keyframe_trail_xy()
+                else:
+                    grid.update(
+                        frame,
+                        pitch_deg=camera.config.pitch_deg,
+                        camera_pos=slam_res.camera_pos,
+                        camera_quat=slam_res.camera_quat,
+                    )
+                est_history.append((float(est_pos[0]), float(est_pos[1]), float(est_yaw)))
+                gt_history.append((float(gt_pos[0]), float(gt_pos[1]), float(gt_yaw)))
+                if not gt_trail or math.hypot(
+                    float(gt_pos[0]) - gt_trail[-1][0],
+                    float(gt_pos[1]) - gt_trail[-1][1],
+                ) >= 0.08:
+                    gt_trail.append((float(gt_pos[0]), float(gt_pos[1])))
+                drone_pos = est_pos
+                drone_yaw = est_yaw
+            else:
+                grid.update(frame, pitch_deg=camera.config.pitch_deg)
+                drone_pos = gt_pos
+                drone_yaw = gt_yaw
+
+            last_pos = drone_pos.copy()
+            last_yaw = drone_yaw
             if exporter is not None:
                 exporter.maybe_add_frame(frame, pitch_deg=camera.config.pitch_deg)
 
@@ -321,8 +469,8 @@ def run_explore_demo(
                 trail.append((float(drone_pos[0]), float(drone_pos[1])))
 
             if manual_mode:
-                cos_y = math.cos(drone_yaw)
-                sin_y = math.sin(drone_yaw)
+                cos_y = math.cos(gt_yaw)
+                sin_y = math.sin(gt_yaw)
                 desired_manual_yaw += active_yaw_dir * manual_yaw_rate * vision_dt
                 current_manual_yaw += 0.35 * (desired_manual_yaw - current_manual_yaw)
                 env.set_target_yaw(current_manual_yaw)
@@ -366,8 +514,18 @@ def run_explore_demo(
                     grid=grid,
                     dt=vision_dt,
                 )
-                action = cmd.action
-                env.set_target_yaw(cmd.target_yaw)
+                if slam is not None:
+                    # Rotate explorer command from estimated frame into physical frame.
+                    yaw_diff = wrap_angle(gt_yaw - drone_yaw)
+                    c_d, s_d = math.cos(yaw_diff), math.sin(yaw_diff)
+                    vx_e, vy_e = float(cmd.action[0, 0]), float(cmd.action[0, 1])
+                    action = cmd.action.copy()
+                    action[0, 0] = c_d * vx_e - s_d * vy_e
+                    action[0, 1] = s_d * vx_e + c_d * vy_e
+                    env.set_target_yaw(wrap_angle(gt_yaw + wrap_angle(cmd.target_yaw - drone_yaw)))
+                else:
+                    action = cmd.action
+                    env.set_target_yaw(cmd.target_yaw)
                 active_path = cmd.active_path
                 frontiers = cmd.frontiers
                 ahead_depth = cmd.min_depth_ahead_m
@@ -389,6 +547,11 @@ def run_explore_demo(
 
             if gui:
                 gt_dir = classify_ground_truth_velocity(state[10:13], frame.camera_quat)
+                ate_live = (
+                    math.hypot(float(drone_pos[0] - gt_pos[0]), float(drone_pos[1] - gt_pos[1]))
+                    if slam is not None
+                    else None
+                )
                 dashboard_rgb = render_explore_dashboard(
                     pov_rgb=frame.rgb,
                     estimate=estimate,
@@ -407,6 +570,12 @@ def run_explore_demo(
                     keyframes_exported=exporter.num_keyframes if exporter is not None else 0,
                     robot_radius_m=explorer_cfg.robot_radius_m,
                     fov_deg=camera.config.fov_deg,
+                    pose_source_label=pose_source.upper(),
+                    ate_live_m=ate_live,
+                    loop_closures=len(slam.loop_events) if slam is not None else 0,
+                    gt_trail_world=gt_trail if slam is not None else (),
+                    gt_drone_pos=gt_pos if slam is not None else None,
+                    loop_closure_segments=slam.loop_closure_segments() if slam is not None else (),
                 )
                 cv2.imshow(
                     EXPLORE_WINDOW_NAME,
@@ -458,10 +627,17 @@ def run_explore_demo(
                     detector.reset()
                     grid.reset()
                     trail.clear()
+                    gt_trail.clear()
+                    est_history.clear()
+                    gt_history.clear()
                     collisions = 0
                     completed = False
                     state = env._getDroneStateVector(0)
+                    rpos = state[0:3].copy()
                     ryaw = yaw_from_quaternion(state[3:7])
+                    prev_gt_yaw = ryaw
+                    if slam is not None:
+                        slam.reset(initial_pos=rpos, initial_yaw=ryaw)
                     explorer.reset(initial_yaw=ryaw)
                     desired_manual_yaw = ryaw
                     current_manual_yaw = ryaw
@@ -520,8 +696,36 @@ def run_explore_demo(
             cv2.destroyAllWindows()
         env.close()
 
+    drift_metrics: SlamDriftMetrics | None = None
+    slam_keyframes = len(slam.keyframes) if slam is not None else 0
+    loop_closures = len(slam.loop_events) if slam is not None else 0
+    if slam is not None and est_history and gt_history:
+        est_arr = np.asarray(est_history, dtype=np.float64)
+        gt_arr = np.asarray(gt_history, dtype=np.float64)
+        drift_metrics = compute_slam_drift_metrics(
+            est_xyyaw=est_arr,
+            gt_xyyaw=gt_arr,
+            rpe_delta=15,
+            num_keyframes=slam_keyframes,
+            num_loop_closures=loop_closures,
+        )
+
     if save_map_prefix is not None:
         map_png_path, map_npz_path = _save_map_snapshot(save_map_prefix)
+        if slam is not None and drift_metrics is not None:
+            pref = Path(save_map_prefix)
+            traj_path = pref.with_name(f"{pref.stem}_trajectory.png")
+            traj_rgb = render_slam_drift_plot(
+                est_xyyaw=np.asarray(est_history, dtype=np.float64),
+                gt_xyyaw=np.asarray(gt_history, dtype=np.float64),
+                metrics=drift_metrics,
+                loop_segments=slam.loop_closure_segments(),
+                x_bounds=grid_cfg.x_bounds,
+                y_bounds=grid_cfg.y_bounds,
+                title=f"GPS-Denied {pose_source.upper()} vs Simulator Ground Truth (Top-Down XY)",
+            )
+            cv2.imwrite(str(traj_path), cv2.cvtColor(traj_rgb, cv2.COLOR_RGB2BGR))
+            trajectory_png_path = traj_path
 
     keyframes_exported = 0
     if exporter is not None:
@@ -539,4 +743,9 @@ def run_explore_demo(
         map_png_path=map_png_path,
         map_npz_path=map_npz_path,
         colmap_dir=colmap_dir,
+        pose_source=pose_source,
+        drift_metrics=drift_metrics,
+        slam_keyframes=slam_keyframes,
+        loop_closures=loop_closures,
+        trajectory_png_path=trajectory_png_path,
     )

@@ -190,6 +190,18 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Close GUI windows automatically when duration ends.",
     )
+    explore_parser.add_argument(
+        "--pose-source",
+        choices=("slam", "vo", "gt"),
+        default="slam",
+        help="Pose source: slam (VO+loop closure), vo (no loops), or gt (default: slam).",
+    )
+    explore_parser.add_argument(
+        "--imu-yaw-drift-deg-s",
+        type=float,
+        default=0.0,
+        help="Optional synthetic MEMS gyro yaw drift rate (deg/s) to test loop closure.",
+    )
 
     colmap_parser = subparsers.add_parser(
         "colmap-verify",
@@ -359,19 +371,34 @@ def _cmd_explore(args: argparse.Namespace) -> int:
         save_map_prefix=args.save_map,
         export_colmap_dir=args.export_colmap,
         wait_on_finish=not args.no_wait,
+        pose_source=args.pose_source,
+        imu_yaw_drift_deg_s=args.imu_yaw_drift_deg_s,
     )
     print(
-        f"Explore finished: frames={result.total_frames}, "
+        f"Explore finished [{result.pose_source.upper()}]: frames={result.total_frames}, "
         f"state={result.final_state.value}, "
         f"coverage={result.coverage_ratio * 100:.1f}%, "
         f"collisions={result.collisions}, "
         f"completed={result.completed}, "
+        f"slam_kf={result.slam_keyframes}, "
+        f"loops={result.loop_closures}, "
         f"keyframes={result.keyframes_exported}"
     )
+    if result.drift_metrics is not None:
+        dm = result.drift_metrics
+        print(
+            f"  Drift vs GT: ATE RMSE={dm.ate_rmse_m:.4f}m "
+            f"(med={dm.ate_median_m:.4f}m, max={dm.ate_max_m:.4f}m, "
+            f"final={dm.final_drift_m:.4f}m) | "
+            f"RPE trans={dm.rpe_trans_rmse_m:.4f}m, yaw={dm.rpe_yaw_rmse_deg:.2f}deg | "
+            f"Yaw RMSE={dm.yaw_rmse_deg:.2f}deg"
+        )
     if result.map_png_path is not None:
         print(f"Saved map PNG: {result.map_png_path}")
     if result.map_npz_path is not None:
         print(f"Saved map NPZ: {result.map_npz_path}")
+    if result.trajectory_png_path is not None:
+        print(f"Saved trajectory PNG: {result.trajectory_png_path}")
     if result.colmap_dir is not None:
         print(f"Exported COLMAP dataset: {result.colmap_dir}")
     return 0
@@ -386,6 +413,7 @@ def _cmd_colmap_verify(args: argparse.Namespace) -> int:
             width=args.width,
             height=args.height,
             export_colmap_dir=args.dataset_dir,
+            pose_source="gt",
         )
         print(
             f"Captured dataset: frames={exp.total_frames}, "
