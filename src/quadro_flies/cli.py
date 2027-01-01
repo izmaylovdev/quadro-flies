@@ -141,7 +141,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     explore_parser.add_argument(
         "--layout",
-        choices=("default", "cluttered"),
+        choices=("default", "cluttered", "furniture", "apartment"),
         default="default",
         help="Room obstacle preset (default: default).",
     )
@@ -202,6 +202,16 @@ def _build_parser() -> argparse.ArgumentParser:
         default=0.0,
         help="Optional synthetic MEMS gyro yaw drift rate (deg/s) to test loop closure.",
     )
+    explore_parser.add_argument(
+        "--no-25d",
+        action="store_true",
+        help="Disable 2.5D height/elevation map (use flat 2D occupancy grid).",
+    )
+    explore_parser.add_argument(
+        "--no-rth",
+        action="store_true",
+        help="Disable automatic Return-to-Home docking when exploration completes.",
+    )
 
     colmap_parser = subparsers.add_parser(
         "colmap-verify",
@@ -229,7 +239,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     colmap_parser.add_argument(
         "--layout",
-        choices=("default", "cluttered"),
+        choices=("default", "cluttered", "furniture", "apartment"),
         default="default",
         help="Room preset when --capture is set (default: default).",
     )
@@ -373,13 +383,19 @@ def _cmd_explore(args: argparse.Namespace) -> int:
         wait_on_finish=not args.no_wait,
         pose_source=args.pose_source,
         imu_yaw_drift_deg_s=args.imu_yaw_drift_deg_s,
+        enable_25d=not args.no_25d,
+        enable_rth=not args.no_rth,
     )
+    home_err_str = f"{result.home_error_m:.3f}m" if result.home_error_m is not None else "n/a"
     print(
         f"Explore finished [{result.pose_source.upper()}]: frames={result.total_frames}, "
         f"state={result.final_state.value}, "
         f"coverage={result.coverage_ratio * 100:.1f}%, "
         f"collisions={result.collisions}, "
         f"completed={result.completed}, "
+        f"rth={result.returned_home} (home_err={home_err_str}), "
+        f"max_z={result.max_flight_z_m:.2f}m, "
+        f"low_obs={result.low_obstacle_cells}, "
         f"slam_kf={result.slam_keyframes}, "
         f"loops={result.loop_closures}, "
         f"keyframes={result.keyframes_exported}"
@@ -414,6 +430,7 @@ def _cmd_colmap_verify(args: argparse.Namespace) -> int:
             height=args.height,
             export_colmap_dir=args.dataset_dir,
             pose_source="gt",
+            enable_rth=False,
         )
         print(
             f"Captured dataset: frames={exp.total_frames}, "

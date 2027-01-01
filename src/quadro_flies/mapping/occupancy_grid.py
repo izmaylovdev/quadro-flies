@@ -35,6 +35,14 @@ class OccupancyGridConfig:
     row_stride: int = 4
     col_stride: int = 4
     drone_clear_radius_m: float = 0.16
+    enable_25d: bool = True
+    floor_z_max_m: float = 0.14
+    ceiling_z_min_m: float = 2.25
+    max_flyover_height_m: float = 0.95
+    vertical_clearance_m: float = 0.35
+    default_cruise_z_m: float = 1.0
+    max_flight_z_m: float = 1.85
+    flyover_cost_weight: float = 0.45
 
 
 @dataclass(frozen=True)
@@ -88,10 +96,14 @@ class OccupancyGrid:
         self.x_min = float(x_min)
         self.y_min = float(y_min)
         self.log_odds = np.zeros((self.ny, self.nx), dtype=np.float32)
+        self.max_height_m = np.full((self.ny, self.nx), np.nan, dtype=np.float32)
+        self.height_hits = np.zeros((self.ny, self.nx), dtype=np.uint16)
 
     def reset(self) -> None:
         """Clear all cells back to unknown (log-odds = 0, probability = 0.5)."""
         self.log_odds.fill(0.0)
+        self.max_height_m.fill(np.nan)
+        self.height_hits.fill(0)
 
     def world_to_cell(self, x: float, y: float) -> tuple[int, int]:
         """Convert world XY meters to grid cell ``(ix, iy)``."""
@@ -136,7 +148,15 @@ class OccupancyGrid:
         cam_x = float(eff_pos[0])
         cam_y = float(eff_pos[1])
         gx0, gy0 = self.world_to_cell(cam_x, cam_y)
-        z_min, z_max = cfg.z_band_m
+        if cfg.enable_25d:
+            valid_elev = (depths >= cfg.min_range_m) & (depths < cfg.max_range_m)
+            if np.any(valid_elev):
+                pts_v = pts_world[valid_elev]
+                self._update_elevation_world(pts_v[:, 0], pts_v[:, 1], pts_v[:, 2])
+            z_min = cfg.max_flyover_height_m
+            z_max = cfg.ceiling_z_min_m
+        else:
+            z_min, z_max = cfg.z_band_m
         lo_min = float(cfg.log_odds_min)
         lo_max = float(cfg.log_odds_max)
         hit_inc = float(cfg.hit_log_odds)
@@ -190,6 +210,58 @@ class OccupancyGrid:
 
         # Gently mark the drone's immediate footprint as free so planning starts cleanly.
         self._clear_footprint(gx0, gy0)
+
+    def _update_elevation_world(
+        self,
+        xs: np.ndarray,
+        ys: np.ndarray,
+        zs: np.ndarray,
+    ) -> None:
+        """Update per-cell maximum surface elevation from world-frame 3D points."""
+        cfg = self.config
+        xs_f = np.asarray(xs, dtype=np.float64).reshape(-1)
+        ys_f = np.asarray(ys, dtype=np.float64).reshape(-1)
+        zs_f = np.asarray(zs, dtype=np.float64).reshape(-1)
+        if xs_f.size == 0:
+            return
+        ix = np.floor((xs_f - self.x_min) / self.resolution).astype(np.int32)
+        iy = np.floor((ys_f - self.y_min) / self.resolution).astype(np.int32)
+        in_grid = (ix >= 0) & (ix < self.nx) & (iy >= 0) & (iy < self.ny)
+
+        elev = in_grid & (zs_f >= cfg.floor_z_max_m) & (zs_f <= cfg.ceiling_z_min_m)
+        if np.any(elev):
+            e_iy = iy[elev]
+            e_ix = ix[elev]
+            e_z = zs_f[elev].astype(np.float32)
+            tmp = np.where(np.isnan(self.max_height_m), np.float32(-1.0), self.max_height_m)
+            np.maximum.at(tmp, (e_iy, e_ix), e_z)
+            self.max_height_m = np.where(tmp < 0.0, np.float32(np.nan), tmp).astype(np.float32)
+            np.add.at(self.height_hits, (e_iy, e_ix), 1)
+
+        flr = in_grid & (zs_f >= -0.10) & (zs_f < cfg.floor_z_max_m)
+        if np.any(flr):
+            f_iy = iy[flr]
+            f_ix = ix[flr]
+            unseen = np.isnan(self.max_height_m[f_iy, f_ix])
+            if np.any(unseen):
+                self.max_height_m[f_iy[unseen], f_ix[unseen]] = np.float32(0.0)
+
+    def update_elevation_from_points(
+        self,
+        drone_x: float,
+        drone_y: float,
+        drone_yaw: float,
+        elev_body_xyz: np.ndarray,
+    ) -> None:
+        """Transform keyframe body-frame elevation samples to world frame and fuse."""
+        pts = np.asarray(elev_body_xyz, dtype=np.float64).reshape(-1, 3)
+        if pts.shape[0] == 0:
+            return
+        cos_y = math.cos(drone_yaw)
+        sin_y = math.sin(drone_yaw)
+        wx = float(drone_x) + cos_y * pts[:, 0] - sin_y * pts[:, 1]
+        wy = float(drone_y) + sin_y * pts[:, 0] + cos_y * pts[:, 1]
+        self._update_elevation_world(wx, wy, pts[:, 2])
 
     def _clear_footprint(self, gx0: int, gy0: int) -> None:
         cfg = self.config
@@ -275,6 +347,14 @@ class OccupancyGrid:
                 camera_offset_xy=camera_offset_xy,
                 weight=weight,
             )
+            elev_pts = getattr(kf, "elev_body_xyz", None)
+            if self.config.enable_25d and elev_pts is not None and len(elev_pts) > 0:
+                self.update_elevation_from_points(
+                    drone_x=float(pose.x),
+                    drone_y=float(pose.y),
+                    drone_yaw=float(pose.yaw),
+                    elev_body_xyz=elev_pts,
+                )
 
     def probabilities(self) -> np.ndarray:
         """Return per-cell occupancy probability ``p in (0, 1)``."""
@@ -297,6 +377,86 @@ class OccupancyGrid:
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
         dilated = cv2.dilate(occ, kernel)
         return dilated > 0
+
+    def low_obstacles_mask(self) -> np.ndarray:
+        """Return boolean mask of observed fly-overable low furniture cells."""
+        if not self.config.enable_25d:
+            return np.zeros((self.ny, self.nx), dtype=bool)
+        cls = self.classification()
+        h = self.max_height_m
+        return (
+            (cls != 1)
+            & (~np.isnan(h))
+            & (h >= self.config.floor_z_max_m)
+            & (h <= self.config.max_flyover_height_m)
+        )
+
+    def required_altitude_map(
+        self,
+        cruise_z_m: float | None = None,
+        clearance_margin_m: float | None = None,
+        dilation_radius_m: float = 0.42,
+    ) -> np.ndarray:
+        """Compute safe fly-over altitude per cell (dilating ONLY low obstacles)."""
+        cfg = self.config
+        cruise_z = float(cfg.default_cruise_z_m if cruise_z_m is None else cruise_z_m)
+        if not cfg.enable_25d:
+            return np.full((self.ny, self.nx), cruise_z, dtype=np.float32)
+        clearance = float(
+            cfg.vertical_clearance_m if clearance_margin_m is None else clearance_margin_m
+        )
+        low_mask = self.low_obstacles_mask()
+        h_low = np.where(low_mask, self.max_height_m, np.float32(0.0)).astype(np.float32)
+        radius_cells = max(1, int(math.ceil(dilation_radius_m / self.resolution)))
+        ksize = 2 * radius_cells + 1
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
+        dilated = cv2.dilate(h_low, kernel)
+        return np.clip(
+            np.maximum(cruise_z, dilated + clearance),
+            cruise_z,
+            float(cfg.max_flight_z_m),
+        ).astype(np.float32)
+
+    def required_altitude_at(
+        self,
+        x: float,
+        y: float,
+        cruise_z_m: float | None = None,
+        clearance_margin_m: float | None = None,
+        dilation_radius_m: float = 0.42,
+    ) -> float:
+        """Fast local-disk query for safe fly-over altitude at world ``(x, y)``."""
+        cfg = self.config
+        cruise_z = float(cfg.default_cruise_z_m if cruise_z_m is None else cruise_z_m)
+        if not cfg.enable_25d:
+            return cruise_z
+        clearance = float(
+            cfg.vertical_clearance_m if clearance_margin_m is None else clearance_margin_m
+        )
+        cx, cy = self.world_to_cell(x, y)
+        r_cells = max(1, int(math.ceil(dilation_radius_m / self.resolution)))
+        x0 = max(0, cx - r_cells)
+        x1 = min(self.nx, cx + r_cells + 1)
+        y0 = max(0, cy - r_cells)
+        y1 = min(self.ny, cy + r_cells + 1)
+        if x1 <= x0 or y1 <= y0:
+            return cruise_z
+
+        h_patch = self.max_height_m[y0:y1, x0:x1]
+        cls_patch = self.classification()[y0:y1, x0:x1]
+        ys_idx, xs_idx = np.ogrid[y0:y1, x0:x1]
+        in_disk = (xs_idx - cx) ** 2 + (ys_idx - cy) ** 2 <= r_cells * r_cells
+        low_patch = (
+            in_disk
+            & (cls_patch != 1)
+            & (~np.isnan(h_patch))
+            & (h_patch >= cfg.floor_z_max_m)
+            & (h_patch <= cfg.max_flyover_height_m)
+        )
+        if not np.any(low_patch):
+            return cruise_z
+        h_max = float(np.max(h_patch[low_patch]))
+        return float(np.clip(max(cruise_z, h_max + clearance), cruise_z, float(cfg.max_flight_z_m)))
 
     def find_frontiers(
         self,
@@ -396,12 +556,15 @@ class OccupancyGrid:
         start_world: tuple[float, float],
         goal_world: tuple[float, float],
         robot_radius_m: float = 0.28,
+        prefer_open_floor: bool = True,
     ) -> list[tuple[float, float]] | None:
         """Plan an 8-connected collision-free A* path in world XY coordinates."""
+        cfg = self.config
         cls = self.classification()
         inflated = self.inflated_obstacles(robot_radius_m=robot_radius_m)
         occ = cls == 1
         strict_blocked = inflated | (cls != 0)
+        low_obs = self.low_obstacles_mask() if (cfg.enable_25d and prefer_open_floor) else None
 
         sx, sy = self.world_to_cell(start_world[0], start_world[1])
         gx, gy = self.world_to_cell(goal_world[0], goal_world[1])
@@ -468,6 +631,14 @@ class OccupancyGrid:
                     extra_penalty = 3.0
                 else:
                     extra_penalty = 0.0
+                    if low_obs is not None and bool(low_obs[ny_, nx_]):
+                        climb_needed = max(
+                            0.0,
+                            float(self.max_height_m[ny_, nx_])
+                            + float(cfg.vertical_clearance_m)
+                            - float(cfg.default_cruise_z_m),
+                        )
+                        extra_penalty = float(cfg.flyover_cost_weight) * (1.0 + climb_needed)
 
                 # Prevent diagonal corner-cutting through occupied/inflated cells.
                 if dx != 0 and dy != 0 and not is_blocked:
@@ -503,9 +674,16 @@ class OccupancyGrid:
         roi = cls[iy0 : iy1 + 1, ix0 : ix1 + 1]
         return float(np.mean(roi != -1))
 
-    def _world_to_canvas(self, x: float, y: float, size_px: int) -> tuple[int, int]:
-        scale_x = size_px / float(self.nx)
-        scale_y = size_px / float(self.ny)
+    def _world_to_canvas(
+        self,
+        x: float,
+        y: float,
+        width_px: int,
+        height_px: int | None = None,
+    ) -> tuple[int, int]:
+        h_px = width_px if height_px is None else height_px
+        scale_x = width_px / float(self.nx)
+        scale_y = h_px / float(self.ny)
         gx = (float(x) - self.x_min) / self.resolution
         gy = (float(y) - self.y_min) / self.resolution
         px = int(round(gx * scale_x))
@@ -525,20 +703,40 @@ class OccupancyGrid:
         gt_trail_world: Sequence[tuple[float, float]] = (),
         gt_drone_pos: np.ndarray | None = None,
         loop_closure_segments: Sequence[tuple[tuple[float, float], tuple[float, float]]] = (),
+        home_pos: tuple[float, float] | None = None,
     ) -> np.ndarray:
         """Render a top-down RGB visualization of the occupancy grid (+Y up)."""
         cls = self.classification()
         inflated = self.inflated_obstacles(robot_radius_m=robot_radius_m)
+        low_obs = self.low_obstacles_mask()
 
         base = np.empty((self.ny, self.nx, 3), dtype=np.uint8)
         base[:, :] = (55, 60, 68)                         # unknown: dark slate
         base[cls == 0] = (235, 238, 242)                  # free: light gray
         base[(cls == 0) & inflated] = (244, 214, 206)     # inflation halo: soft peach
-        base[cls == 1] = (178, 42, 42)                    # occupied: crimson
 
+        if np.any(low_obs):
+            h_safe = np.where(low_obs, self.max_height_m, np.float32(self.config.floor_z_max_m))
+            h_norm = np.clip(
+                (h_safe - self.config.floor_z_max_m)
+                / max(1e-3, self.config.max_flyover_height_m - self.config.floor_z_max_m),
+                0.0,
+                1.0,
+            )
+            r_ch = (235.0 - 7.0 * h_norm).astype(np.uint8)
+            g_ch = (198.0 - 76.0 * h_norm).astype(np.uint8)
+            b_ch = (95.0 - 57.0 * h_norm).astype(np.uint8)
+            base[low_obs, 0] = r_ch[low_obs]
+            base[low_obs, 1] = g_ch[low_obs]
+            base[low_obs, 2] = b_ch[low_obs]
+
+        base[cls == 1] = (178, 42, 42)                    # full-height walls: crimson
+
+        canvas_h = int(size_px)
+        canvas_w = max(1, int(round(size_px * (self.nx / float(self.ny)))))
         canvas = cv2.resize(
             base[::-1, :, :],
-            (size_px, size_px),
+            (canvas_w, canvas_h),
             interpolation=cv2.INTER_NEAREST,
         )
 
@@ -546,18 +744,34 @@ class OccupancyGrid:
         x_max = self.x_min + self.nx * self.resolution
         y_max = self.y_min + self.ny * self.resolution
         for gx in range(int(math.ceil(self.x_min)), int(math.floor(x_max)) + 1):
-            p0 = self._world_to_canvas(gx, self.y_min, size_px)
-            p1 = self._world_to_canvas(gx, y_max, size_px)
+            p0 = self._world_to_canvas(gx, self.y_min, canvas_w, canvas_h)
+            p1 = self._world_to_canvas(gx, y_max, canvas_w, canvas_h)
             cv2.line(canvas, p0, p1, (105, 112, 122), 1)
         for gy in range(int(math.ceil(self.y_min)), int(math.floor(y_max)) + 1):
-            p0 = self._world_to_canvas(self.x_min, gy, size_px)
-            p1 = self._world_to_canvas(x_max, gy, size_px)
+            p0 = self._world_to_canvas(self.x_min, gy, canvas_w, canvas_h)
+            p1 = self._world_to_canvas(x_max, gy, canvas_w, canvas_h)
             cv2.line(canvas, p0, p1, (105, 112, 122), 1)
+
+        # Home charging pad marker (cyan ring + H).
+        if home_pos is not None:
+            hp = self._world_to_canvas(home_pos[0], home_pos[1], canvas_w, canvas_h)
+            cv2.circle(canvas, hp, 11, (20, 175, 220), 2, cv2.LINE_AA)
+            cv2.circle(canvas, hp, 8, (24, 150, 195), -1, cv2.LINE_AA)
+            cv2.putText(
+                canvas,
+                "H",
+                (hp[0] - 5, hp[1] + 4),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.42,
+                (255, 255, 255),
+                1,
+                cv2.LINE_AA,
+            )
 
         # Loop-closure links (magenta).
         for (x0, y0), (x1, y1) in loop_closure_segments:
-            p0 = self._world_to_canvas(x0, y0, size_px)
-            p1 = self._world_to_canvas(x1, y1, size_px)
+            p0 = self._world_to_canvas(x0, y0, canvas_w, canvas_h)
+            p1 = self._world_to_canvas(x1, y1, canvas_w, canvas_h)
             cv2.line(canvas, p0, p1, (210, 50, 210), 2, cv2.LINE_AA)
             cv2.circle(canvas, p0, 3, (210, 50, 210), -1, cv2.LINE_AA)
             cv2.circle(canvas, p1, 3, (210, 50, 210), -1, cv2.LINE_AA)
@@ -565,7 +779,7 @@ class OccupancyGrid:
         # Ground-truth trail (blue) when running SLAM/VO comparison mode.
         if len(gt_trail_world) >= 2:
             pts_gt = np.array(
-                [self._world_to_canvas(x, y, size_px) for x, y in gt_trail_world],
+                [self._world_to_canvas(x, y, canvas_w, canvas_h) for x, y in gt_trail_world],
                 dtype=np.int32,
             )
             cv2.polylines(canvas, [pts_gt], False, (45, 115, 230), 2, cv2.LINE_AA)
@@ -574,7 +788,7 @@ class OccupancyGrid:
         if len(trail_world) >= 2:
             trail_color = (235, 115, 25) if len(gt_trail_world) >= 2 else (45, 115, 230)
             pts = np.array(
-                [self._world_to_canvas(x, y, size_px) for x, y in trail_world],
+                [self._world_to_canvas(x, y, canvas_w, canvas_h) for x, y in trail_world],
                 dtype=np.int32,
             )
             cv2.polylines(canvas, [pts], False, trail_color, 2, cv2.LINE_AA)
@@ -582,7 +796,7 @@ class OccupancyGrid:
         # Active A* planned path (green).
         if len(planned_path) >= 2:
             pts = np.array(
-                [self._world_to_canvas(x, y, size_px) for x, y in planned_path],
+                [self._world_to_canvas(x, y, canvas_w, canvas_h) for x, y in planned_path],
                 dtype=np.int32,
             )
             cv2.polylines(canvas, [pts], False, (35, 185, 75), 2, cv2.LINE_AA)
@@ -590,7 +804,12 @@ class OccupancyGrid:
 
         # Frontier cluster targets (cyan dots).
         for cluster in frontiers:
-            fp = self._world_to_canvas(cluster.target_world[0], cluster.target_world[1], size_px)
+            fp = self._world_to_canvas(
+                cluster.target_world[0],
+                cluster.target_world[1],
+                canvas_w,
+                canvas_h,
+            )
             cv2.circle(canvas, fp, 4, (20, 195, 220), -1, cv2.LINE_AA)
             cv2.circle(canvas, fp, 5, (20, 80, 100), 1, cv2.LINE_AA)
 
@@ -598,18 +817,20 @@ class OccupancyGrid:
         if drone_pos is not None:
             dx = float(drone_pos[0])
             dy = float(drone_pos[1])
-            dp = self._world_to_canvas(dx, dy, size_px)
+            dp = self._world_to_canvas(dx, dy, canvas_w, canvas_h)
             half_fov = math.radians(fov_deg * 0.5)
             cone_len = 1.6
             left_pt = self._world_to_canvas(
                 dx + cone_len * math.cos(drone_yaw + half_fov),
                 dy + cone_len * math.sin(drone_yaw + half_fov),
-                size_px,
+                canvas_w,
+                canvas_h,
             )
             right_pt = self._world_to_canvas(
                 dx + cone_len * math.cos(drone_yaw - half_fov),
                 dy + cone_len * math.sin(drone_yaw - half_fov),
-                size_px,
+                canvas_w,
+                canvas_h,
             )
             overlay = canvas.copy()
             triangle = np.array([dp, left_pt, right_pt], dtype=np.int32)
@@ -619,7 +840,8 @@ class OccupancyGrid:
             tip = self._world_to_canvas(
                 dx + 0.35 * math.cos(drone_yaw),
                 dy + 0.35 * math.sin(drone_yaw),
-                size_px,
+                canvas_w,
+                canvas_h,
             )
             cv2.arrowedLine(canvas, dp, tip, (250, 200, 30), 2, tipLength=0.45)
             cv2.circle(canvas, dp, 6, (250, 200, 30), -1, cv2.LINE_AA)
@@ -627,7 +849,12 @@ class OccupancyGrid:
 
         # Optional ground-truth drone marker (blue ring) for visual drift inspection.
         if gt_drone_pos is not None:
-            gp = self._world_to_canvas(float(gt_drone_pos[0]), float(gt_drone_pos[1]), size_px)
+            gp = self._world_to_canvas(
+                float(gt_drone_pos[0]),
+                float(gt_drone_pos[1]),
+                canvas_w,
+                canvas_h,
+            )
             cv2.circle(canvas, gp, 7, (45, 115, 230), 2, cv2.LINE_AA)
 
         return canvas
@@ -638,8 +865,9 @@ class OccupancyGrid:
         drone_pos: np.ndarray | None = None,
         drone_yaw: float = 0.0,
         trail_world: Sequence[tuple[float, float]] = (),
+        home_pos: tuple[float, float] | None = None,
     ) -> tuple[Path, Path]:
-        """Save rendered map ``<prefix>.png`` and raw log-odds ``<prefix>.npz``."""
+        """Save rendered map ``<prefix>.png`` and raw log-odds/elevation ``<prefix>.npz``."""
         prefix = Path(path_prefix)
         prefix.parent.mkdir(parents=True, exist_ok=True)
         png_path = prefix.with_suffix(".png")
@@ -649,11 +877,13 @@ class OccupancyGrid:
             drone_pos=drone_pos,
             drone_yaw=drone_yaw,
             trail_world=trail_world,
+            home_pos=home_pos,
         )
         cv2.imwrite(str(png_path), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
         np.savez_compressed(
             npz_path,
             log_odds=self.log_odds,
+            max_height_m=self.max_height_m,
             x_bounds=np.array(self.config.x_bounds, dtype=np.float64),
             y_bounds=np.array(self.config.y_bounds, dtype=np.float64),
             resolution_m=np.array([self.resolution], dtype=np.float64),
@@ -703,7 +933,11 @@ def extract_horizontal_scan(
 
     cam_x = float(offset_b[0])
     cam_y = float(offset_b[1])
-    z_min, z_max = cfg.z_band_m
+    if cfg.enable_25d:
+        z_min = cfg.max_flyover_height_m
+        z_max = cfg.ceiling_z_min_m
+    else:
+        z_min, z_max = cfg.z_band_m
     endpoints: list[tuple[float, float]] = []
     hits: list[bool] = []
 
@@ -736,6 +970,63 @@ def extract_horizontal_scan(
     if not endpoints:
         return np.zeros((0, 2), dtype=np.float32), np.zeros((0,), dtype=bool)
     return np.array(endpoints, dtype=np.float32), np.array(hits, dtype=bool)
+
+
+def extract_elevation_points(
+    depth_m: np.ndarray,
+    intrinsics: np.ndarray,
+    drone_z: float,
+    camera_offset_body: tuple[float, float, float] = (0.06, 0.0, 0.02),
+    pitch_deg: float = 0.0,
+    config: OccupancyGridConfig | None = None,
+    stride_scale: int = 2,
+) -> np.ndarray:
+    """Extract compact ``(M, 3)`` body-frame XY + world-Z elevation samples.
+
+    Storing these alongside each SLAM keyframe lets
+    :meth:`OccupancyGrid.rebuild_from_keyframes` restore aligned low-furniture
+    heights after a loop-closure pose-graph optimization.
+    """
+    cfg = config or OccupancyGridConfig()
+    h, w = depth_m.shape[:2]
+    r_step = max(1, int(cfg.row_stride) * max(1, int(stride_scale)))
+    c_step = max(1, int(cfg.col_stride) * max(1, int(stride_scale)))
+    vs = np.arange(0, h, r_step, dtype=np.int32)
+    us = np.arange(0, w, c_step, dtype=np.int32)
+    sampled_depth = np.asarray(depth_m[np.ix_(vs, us)], dtype=np.float64)
+
+    k = np.asarray(intrinsics, dtype=np.float64)
+    fx = float(k[0, 0])
+    fy = float(k[1, 1])
+    cx = float(k[0, 2])
+    cy = float(k[1, 2])
+
+    uu, vv = np.meshgrid(us.astype(np.float64) + 0.5, vs.astype(np.float64) + 0.5)
+    x_c = (uu - cx) * sampled_depth / fx
+    y_c = (vv - cy) * sampled_depth / fy
+    pts_cam = np.stack([x_c, y_c, sampled_depth], axis=-1)
+
+    pitch_rad = float(np.deg2rad(pitch_deg))
+    right_b = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+    down_b = np.array([math.sin(pitch_rad), 0.0, -math.cos(pitch_rad)], dtype=np.float64)
+    fwd_b = np.array([math.cos(pitch_rad), 0.0, math.sin(pitch_rad)], dtype=np.float64)
+    r_bc = np.column_stack([right_b, down_b, fwd_b])
+    offset_b = np.array(camera_offset_body, dtype=np.float64)
+    pts_body = pts_cam @ r_bc.T + offset_b
+    world_z = pts_body[..., 2] + float(drone_z)
+
+    mask = (
+        (sampled_depth >= cfg.min_range_m)
+        & (sampled_depth < cfg.max_range_m)
+        & (world_z >= cfg.floor_z_max_m)
+        & (world_z <= cfg.ceiling_z_min_m)
+    )
+    if not np.any(mask):
+        return np.zeros((0, 3), dtype=np.float32)
+    bx = pts_body[..., 0][mask]
+    by = pts_body[..., 1][mask]
+    wz = world_z[mask]
+    return np.stack([bx, by, wz], axis=-1).astype(np.float32)
 
 
 def yaw_from_quaternion(quat: np.ndarray) -> float:

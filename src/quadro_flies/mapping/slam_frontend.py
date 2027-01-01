@@ -15,7 +15,11 @@ from dataclasses import dataclass, field
 import cv2
 import numpy as np
 
-from quadro_flies.mapping.occupancy_grid import OccupancyGridConfig, extract_horizontal_scan
+from quadro_flies.mapping.occupancy_grid import (
+    OccupancyGridConfig,
+    extract_elevation_points,
+    extract_horizontal_scan,
+)
 from quadro_flies.mapping.pose_graph import (
     Pose2D,
     PoseGraph2D,
@@ -30,6 +34,7 @@ from quadro_flies.mapping.visual_odometry import (
     _euler_to_quat_xyzw,
     _euler_to_rot_matrix,
     _sample_clean_depths,
+    _zero_indexed_intrinsics,
     backproject_pixels_cam,
 )
 
@@ -47,7 +52,7 @@ class SlamConfig:
     loop_min_kf_gap: int = 8
     loop_search_radius_m: float = 2.4
     loop_min_matches: int = 20
-    loop_min_inliers: int = 14
+    loop_min_inliers: int = 22
     loop_min_inlier_ratio: float = 0.25
     loop_max_rel_dist_m: float = 2.0
     loop_max_tilt_deg: float = 12.0
@@ -72,6 +77,9 @@ class SlamKeyframe:
     orb_valid_3d: np.ndarray
     scan_body_xy: np.ndarray
     scan_is_hit: np.ndarray
+    elev_body_xyz: np.ndarray = field(
+        default_factory=lambda: np.zeros((0, 3), dtype=np.float32)
+    )
 
 
 @dataclass(frozen=True)
@@ -156,7 +164,8 @@ class VisualSlamSystem:
         )
         pts3d = np.zeros((len(kp_xy), 3), dtype=np.float64)
         if np.any(valid):
-            pts3d[valid] = backproject_pixels_cam(kp_xy[valid], depths[valid], intrinsics)
+            k0 = _zero_indexed_intrinsics(intrinsics)
+            pts3d[valid] = backproject_pixels_cam(kp_xy[valid], depths[valid], k0)
         return kp_xy, desc, pts3d, valid
 
     def _detect_loop_closure(
@@ -175,7 +184,7 @@ class VisualSlamSystem:
 
         r_bc = _body_to_camera_rotation(pitch_deg=pitch_deg)
         offset_b = np.array(cfg.vo_config.camera_offset_body, dtype=np.float64)
-        k = np.asarray(intrinsics, dtype=np.float64)
+        k = _zero_indexed_intrinsics(intrinsics)
 
         best_event: LoopClosureEvent | None = None
         for cand_id in range(0, max_cand_id + 1):
@@ -323,6 +332,17 @@ class VisualSlamSystem:
                 pitch_deg=pitch_deg,
                 config=self.config.grid_config,
             )
+            if self.config.grid_config.enable_25d:
+                elev_pts = extract_elevation_points(
+                    depth_m=depth_m,
+                    intrinsics=intrinsics,
+                    drone_z=float(drone_pos[2]),
+                    camera_offset_body=self.config.vo_config.camera_offset_body,
+                    pitch_deg=pitch_deg,
+                    config=self.config.grid_config,
+                )
+            else:
+                elev_pts = np.zeros((0, 3), dtype=np.float32)
             kf_id = self.pose_graph.add_node(cur_pose)
             new_kf = SlamKeyframe(
                 kf_id=kf_id,
@@ -336,6 +356,7 @@ class VisualSlamSystem:
                 orb_valid_3d=orb_valid,
                 scan_body_xy=scan_xy,
                 scan_is_hit=scan_hit,
+                elev_body_xyz=elev_pts,
             )
             if kf_id > 0:
                 prev_kf = self.keyframes[-1]

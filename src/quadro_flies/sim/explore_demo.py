@@ -71,6 +71,10 @@ class ExploreResult:
     slam_keyframes: int = 0
     loop_closures: int = 0
     trajectory_png_path: Path | None = None
+    returned_home: bool = False
+    home_error_m: float | None = None
+    max_flight_z_m: float = 0.0
+    low_obstacle_cells: int = 0
 
 
 def make_room_config(layout: str, episode_len_sec: float) -> RoomConfig:
@@ -83,6 +87,7 @@ def make_room_config(layout: str, episode_len_sec: float) -> RoomConfig:
             episode_len_sec=episode_len_sec,
             include_walls=True,
             enable_textures=True,
+            show_home_pad=True,
         )
     if layout == "cluttered":
         return RoomConfig(
@@ -92,6 +97,7 @@ def make_room_config(layout: str, episode_len_sec: float) -> RoomConfig:
             episode_len_sec=episode_len_sec,
             include_walls=True,
             enable_textures=True,
+            show_home_pad=True,
             obstacles=(
                 ObstacleBox(position=(-0.3, 0.5, 1.0), half_extents=(0.15, 0.85, 1.0)),
                 ObstacleBox(position=(0.9, -0.6, 1.0), half_extents=(0.22, 0.22, 1.0)),
@@ -99,7 +105,52 @@ def make_room_config(layout: str, episode_len_sec: float) -> RoomConfig:
                 ObstacleBox(position=(1.2, 1.1, 1.0), half_extents=(0.20, 0.20, 1.0)),
             ),
         )
-    raise ValueError(f"Unknown layout {layout!r}; expected 'default' or 'cluttered'.")
+    if layout == "furniture":
+        return RoomConfig(
+            start_xyz=(-1.6, 0.0, 1.0),
+            goal_xyz=(2.2, 2.2, 2.2),
+            terminate_on_goal=False,
+            episode_len_sec=episode_len_sec,
+            include_walls=True,
+            enable_textures=True,
+            show_home_pad=True,
+            obstacles=(
+                # Full-height North and South dividing walls leaving a 2.0 m central gap.
+                ObstacleBox(position=(0.0, 1.75, 1.25), half_extents=(0.18, 0.75, 1.25)),
+                ObstacleBox(position=(0.0, -1.75, 1.25), half_extents=(0.18, 0.75, 1.25)),
+                # Low coffee-table barrier (0.55 m) blocking flat 2D navigation.
+                ObstacleBox(position=(0.0, 0.0, 0.275), half_extents=(0.30, 1.00, 0.275)),
+                # Medium desk (0.88 m) in the East half requiring automatic altitude climb.
+                ObstacleBox(position=(1.25, 0.10, 0.44), half_extents=(0.35, 0.55, 0.44)),
+            ),
+        )
+    if layout == "apartment":
+        return RoomConfig(
+            x_bounds=(-3.5, 3.5),
+            y_bounds=(-2.5, 2.5),
+            start_xyz=(-2.4, -1.1, 1.0),
+            goal_xyz=(3.2, 2.2, 2.2),
+            terminate_on_goal=False,
+            episode_len_sec=episode_len_sec,
+            include_walls=True,
+            enable_textures=True,
+            show_home_pad=True,
+            obstacles=(
+                # Central divider at x=-0.20 with a 1.30 m doorway (y in [-0.65, +0.65]).
+                ObstacleBox(position=(-0.20, 1.575, 1.25), half_extents=(0.08, 0.925, 1.25)),
+                ObstacleBox(position=(-0.20, -1.575, 1.25), half_extents=(0.08, 0.925, 1.25)),
+                # East room divider separating SE Bedroom and NE Study with a 1.37 m hallway.
+                ObstacleBox(position=(2.375, 0.15, 1.25), half_extents=(1.125, 0.08, 1.25)),
+                # Low furniture across all three rooms.
+                ObstacleBox(position=(-1.80, 0.55, 0.27), half_extents=(0.45, 0.35, 0.27)),
+                ObstacleBox(position=(-2.50, 1.55, 0.24), half_extents=(0.35, 0.25, 0.24)),
+                ObstacleBox(position=(2.35, -1.35, 0.30), half_extents=(0.55, 0.45, 0.30)),
+                ObstacleBox(position=(2.40, 1.45, 0.42), half_extents=(0.45, 0.35, 0.42)),
+            ),
+        )
+    raise ValueError(
+        f"Unknown layout {layout!r}; expected 'default', 'cluttered', 'furniture', or 'apartment'."
+    )
 
 
 def render_explore_dashboard(
@@ -127,8 +178,10 @@ def render_explore_dashboard(
     gt_trail_world: Sequence[tuple[float, float]] = (),
     gt_drone_pos: np.ndarray | None = None,
     loop_closure_segments: Sequence[tuple[tuple[float, float], tuple[float, float]]] = (),
+    home_pos: tuple[float, float] | None = None,
+    altitude_m: float | None = None,
 ) -> np.ndarray:
-    """Compose a side-by-side RGB dashboard: POV + Optical Flow | 2D SLAM Map."""
+    """Compose a side-by-side RGB dashboard: POV + Optical Flow | 2D/2.5D SLAM Map."""
     left_raw = render_flow_overlay(
         pov_rgb,
         estimate,
@@ -151,6 +204,7 @@ def render_explore_dashboard(
         gt_trail_world=gt_trail_world,
         gt_drone_pos=gt_drone_pos,
         loop_closure_segments=loop_closure_segments,
+        home_pos=home_pos,
     )
 
     body = np.hstack([left, right])
@@ -162,6 +216,8 @@ def render_explore_dashboard(
         f"Cov: {coverage_ratio * 100:5.1f}% | "
         f"Ahead: {ahead_depth_m:4.2f}m"
     )
+    if altitude_m is not None:
+        header_txt += f" | Alt: {altitude_m:4.2f}m"
     if ate_live_m is not None:
         header_txt += f" | ATE: {ate_live_m:.3f}m | Loops: {loop_closures}"
     else:
@@ -171,7 +227,7 @@ def render_explore_dashboard(
         header_txt,
         (12, 23),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.52,
+        0.50,
         (235, 240, 245),
         1,
         cv2.LINE_AA,
@@ -179,7 +235,7 @@ def render_explore_dashboard(
 
     footer = np.full((30, total_w, 3), (28, 32, 38), dtype=np.uint8)
     footer_txt = (
-        "M: Auto/Manual | WASD/Arrows | U/J: Up/Dn | H/K or Z/C: Spin | "
+        "M: Auto/Manual | B: Home | WASD/Arrows | U/J: Up/Dn | H/K or Z/C: Spin | "
         "P: Save map | G: Gimbal | R: Reset | Q/Esc: Quit"
     )
     cv2.putText(
@@ -212,6 +268,8 @@ def run_explore_demo(
     imu_yaw_drift_deg_s: float = 0.0,
     vo_config: VOConfig | None = None,
     slam_config: SlamConfig | None = None,
+    enable_25d: bool = True,
+    enable_rth: bool = True,
 ) -> ExploreResult:
     """Run autonomous frontier-based SLAM mapping with optional COLMAP export."""
     if pose_source not in ("slam", "vo", "gt"):
@@ -233,6 +291,7 @@ def run_explore_demo(
         x_bounds=(room_cfg.x_bounds[0] - 0.2, room_cfg.x_bounds[1] + 0.2),
         y_bounds=(room_cfg.y_bounds[0] - 0.2, room_cfg.y_bounds[1] + 0.2),
         resolution_m=resolution_m,
+        enable_25d=enable_25d,
     )
     grid = OccupancyGrid(config=grid_cfg)
 
@@ -241,6 +300,7 @@ def run_explore_demo(
         cruise_speed_scale=speed_scale,
         room_x_bounds=room_cfg.x_bounds,
         room_y_bounds=room_cfg.y_bounds,
+        enable_return_to_home=enable_rth,
     )
     explorer = VacuumExplorer(config=explorer_cfg)
 
@@ -305,6 +365,8 @@ def run_explore_demo(
     colmap_dir: Path | None = None
     imu_drift_rad_s = math.radians(float(imu_yaw_drift_deg_s))
     cam_offset_xy = (float(cam_cfg.offset_body[0]), float(cam_cfg.offset_body[1]))
+    home_xy = (float(room_cfg.start_xyz[0]), float(room_cfg.start_xyz[1]))
+    max_flight_z = float(room_cfg.start_xyz[2])
 
     def _save_map_snapshot(prefix: str | Path) -> tuple[Path, Path]:
         if slam is not None:
@@ -319,11 +381,13 @@ def run_explore_demo(
                 gt_trail_world=gt_trail,
                 gt_drone_pos=last_gt_pos,
                 loop_closure_segments=slam.loop_closure_segments(),
+                home_pos=home_xy,
             )
             cv2.imwrite(str(png_path), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
             np.savez_compressed(
                 npz_path,
                 log_odds=grid.log_odds,
+                max_height_m=grid.max_height_m,
                 x_bounds=np.array(grid.config.x_bounds, dtype=np.float64),
                 y_bounds=np.array(grid.config.y_bounds, dtype=np.float64),
                 resolution_m=np.array([grid.resolution], dtype=np.float64),
@@ -334,6 +398,7 @@ def run_explore_demo(
             drone_pos=last_pos,
             drone_yaw=last_yaw,
             trail_world=trail,
+            home_pos=home_xy,
         )
 
     try:
@@ -349,7 +414,8 @@ def run_explore_demo(
         prev_gt_yaw = init_gt_yaw
         if slam is not None:
             slam.reset(initial_pos=init_gt_pos, initial_yaw=init_gt_yaw)
-        explorer.reset(initial_yaw=init_gt_yaw)
+        home_xy = (float(init_gt_pos[0]), float(init_gt_pos[1]))
+        explorer.reset(initial_yaw=init_gt_yaw, home_xy=home_xy)
         env.set_target_yaw(init_gt_yaw)
 
         display_flow: np.ndarray | None = None
@@ -391,6 +457,7 @@ def run_explore_demo(
             gt_quat = state[3:7]
             gt_yaw = yaw_from_quaternion(gt_quat)
             last_gt_pos = gt_pos.copy()
+            max_flight_z = max(max_flight_z, float(gt_pos[2]))
 
             frame = camera.capture(
                 physics_client_id=env.CLIENT,
@@ -426,6 +493,7 @@ def run_explore_demo(
                         camera_offset_xy=cam_offset_xy,
                     )
                     trail = slam.keyframe_trail_xy()
+                    explorer.notify_map_updated()
                 else:
                     grid.update(
                         frame,
@@ -576,6 +644,8 @@ def run_explore_demo(
                     gt_trail_world=gt_trail if slam is not None else (),
                     gt_drone_pos=gt_pos if slam is not None else None,
                     loop_closure_segments=slam.loop_closure_segments() if slam is not None else (),
+                    home_pos=home_xy,
+                    altitude_m=float(gt_pos[2]),
                 )
                 cv2.imshow(
                     EXPLORE_WINDOW_NAME,
@@ -595,6 +665,9 @@ def run_explore_demo(
                 save_now = (low_ch == "p") or bool(
                     pb_events.get(ord("p"), 0) & p.KEY_WAS_TRIGGERED
                 )
+                rth_now = (low_ch == "b") or bool(
+                    pb_events.get(ord("b"), 0) & p.KEY_WAS_TRIGGERED
+                )
 
                 if inp.quit or not p.isConnected(env.CLIENT):
                     quit_requested = True
@@ -603,6 +676,14 @@ def run_explore_demo(
                     and cv2.getWindowProperty(EXPLORE_WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1
                 ):
                     quit_requested = True
+                elif rth_now:
+                    manual_mode = False
+                    active_body[:] = 0.0
+                    cv_body_dir[:] = 0.0
+                    smoothed_world_vel[:] = 0.0
+                    active_yaw_dir = 0.0
+                    cv_yaw_dir = 0.0
+                    explorer.command_return_home()
                 elif toggle_manual:
                     manual_mode = not manual_mode
                     active_body[:] = 0.0
@@ -638,7 +719,8 @@ def run_explore_demo(
                     prev_gt_yaw = ryaw
                     if slam is not None:
                         slam.reset(initial_pos=rpos, initial_yaw=ryaw)
-                    explorer.reset(initial_yaw=ryaw)
+                    home_xy = (float(rpos[0]), float(rpos[1]))
+                    explorer.reset(initial_yaw=ryaw, home_xy=home_xy)
                     desired_manual_yaw = ryaw
                     current_manual_yaw = ryaw
                     active_yaw_dir = 0.0
@@ -733,6 +815,12 @@ def run_explore_demo(
         keyframes_exported = summary.num_keyframes
         colmap_dir = summary.output_dir
 
+    home_error_m = math.hypot(
+        float(last_gt_pos[0]) - float(home_xy[0]),
+        float(last_gt_pos[1]) - float(home_xy[1]),
+    )
+    low_obstacle_cells = int(np.sum(grid.low_obstacles_mask()))
+
     return ExploreResult(
         total_frames=total_frames,
         coverage_ratio=last_coverage,
@@ -748,4 +836,8 @@ def run_explore_demo(
         slam_keyframes=slam_keyframes,
         loop_closures=loop_closures,
         trajectory_png_path=trajectory_png_path,
+        returned_home=bool(explorer.docked_home),
+        home_error_m=home_error_m,
+        max_flight_z_m=max_flight_z,
+        low_obstacle_cells=low_obstacle_cells,
     )

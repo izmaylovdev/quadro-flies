@@ -171,6 +171,8 @@ def test_pycolmap_end_to_end_triangulate_and_sfm(tmp_path: Path) -> None:
         width=320,
         height=240,
         export_colmap_dir=dataset_dir,
+        pose_source="gt",
+        enable_rth=False,
     )
     assert exp.collisions == 0
     assert exp.keyframes_exported >= 20
