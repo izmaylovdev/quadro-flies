@@ -1,0 +1,556 @@
+"""2D log-odds occupancy grid SLAM, frontier detection, and A* planning (zero ML)."""
+
+from __future__ import annotations
+
+import heapq
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pybullet as p
+
+from quadro_flies.mapping.geometry import backproject_depth_to_world
+from quadro_flies.sensors.pov_camera import CameraFrame
+
+
+@dataclass(frozen=True)
+class OccupancyGridConfig:
+    """Parameters controlling 2D log-odds occupancy mapping."""
+
+    x_bounds: tuple[float, float] = (-2.7, 2.7)
+    y_bounds: tuple[float, float] = (-2.7, 2.7)
+    resolution_m: float = 0.05
+    z_band_m: tuple[float, float] = (0.20, 2.00)
+    min_range_m: float = 0.15
+    max_range_m: float = 4.5
+    hit_log_odds: float = 0.85
+    miss_log_odds: float = -0.35
+    log_odds_min: float = -4.0
+    log_odds_max: float = 4.0
+    free_threshold: float = 0.35
+    occ_threshold: float = 0.65
+    row_stride: int = 4
+    col_stride: int = 4
+    drone_clear_radius_m: float = 0.16
+
+
+@dataclass(frozen=True)
+class FrontierCluster:
+    """Connected boundary between known free space and unknown space."""
+
+    centroid_world: tuple[float, float]
+    target_world: tuple[float, float]
+    target_cell: tuple[int, int]
+    size_cells: int
+
+
+def _bresenham(x0: int, y0: int, x1: int, y1: int) -> list[tuple[int, int]]:
+    """Trace integer grid cells from ``(x0, y0)`` to ``(x1, y1)`` inclusive."""
+    cells: list[tuple[int, int]] = []
+    dx = abs(x1 - x0)
+    dy = abs(y1 - y0)
+    sx = 1 if x0 < x1 else -1
+    sy = 1 if y0 < y1 else -1
+    err = dx - dy
+    x, y = x0, y0
+    while True:
+        cells.append((x, y))
+        if x == x1 and y == y1:
+            break
+        e2 = 2 * err
+        if e2 > -dy:
+            err -= dy
+            x += sx
+        if e2 < dx:
+            err += dx
+            y += sy
+    return cells
+
+
+class OccupancyGrid:
+    """Real-time 2D log-odds occupancy grid updated from onboard depth frames.
+
+    Each cell stores log-odds ``L = log(p / (1 - p))`` so Bayesian updates are
+    simple additions (``+hit_log_odds`` for obstacle endpoints, ``miss_log_odds``
+    for rays passing through free air).
+    """
+
+    def __init__(self, config: OccupancyGridConfig | None = None) -> None:
+        self.config = config or OccupancyGridConfig()
+        x_min, x_max = self.config.x_bounds
+        y_min, y_max = self.config.y_bounds
+        self.resolution = float(self.config.resolution_m)
+        self.nx = int(math.ceil((x_max - x_min) / self.resolution))
+        self.ny = int(math.ceil((y_max - y_min) / self.resolution))
+        self.x_min = float(x_min)
+        self.y_min = float(y_min)
+        self.log_odds = np.zeros((self.ny, self.nx), dtype=np.float32)
+
+    def reset(self) -> None:
+        """Clear all cells back to unknown (log-odds = 0, probability = 0.5)."""
+        self.log_odds.fill(0.0)
+
+    def world_to_cell(self, x: float, y: float) -> tuple[int, int]:
+        """Convert world XY meters to grid cell ``(ix, iy)``."""
+        ix = int(math.floor((float(x) - self.x_min) / self.resolution))
+        iy = int(math.floor((float(y) - self.y_min) / self.resolution))
+        return ix, iy
+
+    def cell_to_world(self, ix: int, iy: int) -> tuple[float, float]:
+        """Convert grid cell ``(ix, iy)`` to world XY center in meters."""
+        wx = self.x_min + (float(ix) + 0.5) * self.resolution
+        wy = self.y_min + (float(iy) + 0.5) * self.resolution
+        return wx, wy
+
+    def in_bounds(self, ix: int, iy: int) -> bool:
+        """Return True if ``(ix, iy)`` lies inside the grid."""
+        return 0 <= ix < self.nx and 0 <= iy < self.ny
+
+    def update(self, frame: CameraFrame, pitch_deg: float = 0.0) -> None:
+        """Fuse one RGB-D :class:`CameraFrame` into the 2D occupancy grid."""
+        cfg = self.config
+        pts_world, depths, _, _ = backproject_depth_to_world(
+            depth_m=frame.depth_m,
+            intrinsics=frame.intrinsics,
+            camera_pos=frame.camera_pos,
+            camera_quat=frame.camera_quat,
+            pitch_deg=pitch_deg,
+            row_stride=cfg.row_stride,
+            col_stride=cfg.col_stride,
+        )
+        cam_x = float(frame.camera_pos[0])
+        cam_y = float(frame.camera_pos[1])
+        gx0, gy0 = self.world_to_cell(cam_x, cam_y)
+        z_min, z_max = cfg.z_band_m
+        lo_min = float(cfg.log_odds_min)
+        lo_max = float(cfg.log_odds_max)
+        hit_inc = float(cfg.hit_log_odds)
+        miss_inc = float(cfg.miss_log_odds)
+
+        num_cols = pts_world.shape[1]
+        for j in range(num_cols):
+            col_pts = pts_world[:, j, :]
+            col_d = depths[:, j]
+            in_band = (col_pts[:, 2] >= z_min) & (col_pts[:, 2] <= z_max) & (
+                col_d >= cfg.min_range_m
+            )
+            if not np.any(in_band):
+                continue
+
+            hit_mask = in_band & (col_d < cfg.max_range_m)
+            if np.any(hit_mask):
+                hit_indices = np.flatnonzero(hit_mask)
+                best_idx = int(hit_indices[int(np.argmin(col_d[hit_indices]))])
+                wx = float(col_pts[best_idx, 0])
+                wy = float(col_pts[best_idx, 1])
+                is_hit = True
+            else:
+                clear_indices = np.flatnonzero(in_band)
+                mid_idx = int(clear_indices[len(clear_indices) // 2])
+                dx = float(col_pts[mid_idx, 0]) - cam_x
+                dy = float(col_pts[mid_idx, 1]) - cam_y
+                horiz_norm = math.hypot(dx, dy)
+                if horiz_norm < 1e-6:
+                    continue
+                scale = cfg.max_range_m / horiz_norm
+                wx = cam_x + dx * scale
+                wy = cam_y + dy * scale
+                is_hit = False
+
+            gx1, gy1 = self.world_to_cell(wx, wy)
+            cells = _bresenham(gx0, gy0, gx1, gy1)
+            if not cells:
+                continue
+
+            for cx, cy in cells[:-1]:
+                if 0 <= cx < self.nx and 0 <= cy < self.ny:
+                    val = float(self.log_odds[cy, cx]) + miss_inc
+                    self.log_odds[cy, cx] = max(lo_min, min(lo_max, val))
+
+            ex, ey = cells[-1]
+            if 0 <= ex < self.nx and 0 <= ey < self.ny:
+                delta = hit_inc if is_hit else miss_inc
+                val = float(self.log_odds[ey, ex]) + delta
+                self.log_odds[ey, ex] = max(lo_min, min(lo_max, val))
+
+        # Gently mark the drone's immediate footprint as free so planning starts cleanly.
+        clear_r_cells = max(1, int(math.ceil(cfg.drone_clear_radius_m / self.resolution)))
+        r_sq = clear_r_cells * clear_r_cells
+        for dy in range(-clear_r_cells, clear_r_cells + 1):
+            iy = gy0 + dy
+            if not (0 <= iy < self.ny):
+                continue
+            for dx in range(-clear_r_cells, clear_r_cells + 1):
+                ix = gx0 + dx
+                if not (0 <= ix < self.nx) or (dx * dx + dy * dy) > r_sq:
+                    continue
+                if self.log_odds[iy, ix] < 0.5:
+                    self.log_odds[iy, ix] = max(lo_min, min(float(self.log_odds[iy, ix]), -0.8))
+
+    def probabilities(self) -> np.ndarray:
+        """Return per-cell occupancy probability ``p in (0, 1)``."""
+        return (1.0 / (1.0 + np.exp(-self.log_odds))).astype(np.float32)
+
+    def classification(self) -> np.ndarray:
+        """Classify cells as ``-1`` (unknown), ``0`` (free), or ``1`` (occupied)."""
+        probs = self.probabilities()
+        cls = np.full((self.ny, self.nx), -1, dtype=np.int8)
+        cls[probs <= self.config.free_threshold] = 0
+        cls[probs >= self.config.occ_threshold] = 1
+        return cls
+
+    def inflated_obstacles(self, robot_radius_m: float = 0.28) -> np.ndarray:
+        """Return boolean mask of obstacles dilated by ``robot_radius_m`` (C-space)."""
+        cls = self.classification()
+        occ = (cls == 1).astype(np.uint8)
+        radius_cells = max(1, int(math.ceil(robot_radius_m / self.resolution)))
+        ksize = 2 * radius_cells + 1
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
+        dilated = cv2.dilate(occ, kernel)
+        return dilated > 0
+
+    def find_frontiers(
+        self,
+        robot_radius_m: float = 0.28,
+        min_cluster_cells: int = 4,
+        room_x_bounds: tuple[float, float] | None = None,
+        room_y_bounds: tuple[float, float] | None = None,
+    ) -> list[FrontierCluster]:
+        """Detect clusters of free cells adjacent to unknown space (Yamauchi 1997)."""
+        cls = self.classification()
+        inflated = self.inflated_obstacles(robot_radius_m=robot_radius_m)
+
+        unknown = cls == -1
+        adj_unknown = np.zeros_like(unknown, dtype=bool)
+        adj_unknown[:-1, :] |= unknown[1:, :]
+        adj_unknown[1:, :] |= unknown[:-1, :]
+        adj_unknown[:, :-1] |= unknown[:, 1:]
+        adj_unknown[:, 1:] |= unknown[:, :-1]
+
+        frontier_mask = (cls == 0) & (~inflated) & adj_unknown
+        if room_x_bounds is not None and room_y_bounds is not None:
+            ix0, iy0 = self.world_to_cell(room_x_bounds[0], room_y_bounds[0])
+            ix1, iy1 = self.world_to_cell(room_x_bounds[1], room_y_bounds[1])
+            ix0 = max(0, ix0)
+            iy0 = max(0, iy0)
+            ix1 = min(self.nx - 1, ix1)
+            iy1 = min(self.ny - 1, iy1)
+            roi = np.zeros_like(frontier_mask, dtype=bool)
+            roi[iy0 : iy1 + 1, ix0 : ix1 + 1] = True
+            frontier_mask &= roi
+
+        num_labels, labels = cv2.connectedComponents(
+            frontier_mask.astype(np.uint8),
+            connectivity=8,
+        )
+        clusters: list[FrontierCluster] = []
+        for label_id in range(1, num_labels):
+            ys, xs = np.nonzero(labels == label_id)
+            size = int(xs.size)
+            if size < min_cluster_cells:
+                continue
+            mean_x = float(np.mean(xs))
+            mean_y = float(np.mean(ys))
+            dists_sq = (xs.astype(np.float64) - mean_x) ** 2 + (
+                ys.astype(np.float64) - mean_y
+            ) ** 2
+            best_i = int(np.argmin(dists_sq))
+            tx = int(xs[best_i])
+            ty = int(ys[best_i])
+            centroid_w = (
+                self.x_min + (mean_x + 0.5) * self.resolution,
+                self.y_min + (mean_y + 0.5) * self.resolution,
+            )
+            clusters.append(
+                FrontierCluster(
+                    centroid_world=centroid_w,
+                    target_world=self.cell_to_world(tx, ty),
+                    target_cell=(tx, ty),
+                    size_cells=size,
+                )
+            )
+        clusters.sort(key=lambda c: c.size_cells, reverse=True)
+        return clusters
+
+    def _line_is_clear(
+        self,
+        c0: tuple[int, int],
+        c1: tuple[int, int],
+        blocked: np.ndarray,
+    ) -> bool:
+        for ix, iy in _bresenham(c0[0], c0[1], c1[0], c1[1]):
+            if not self.in_bounds(ix, iy) or blocked[iy, ix]:
+                return False
+        return True
+
+    def _simplify_path(
+        self,
+        cells: list[tuple[int, int]],
+        blocked: np.ndarray,
+    ) -> list[tuple[int, int]]:
+        if len(cells) <= 2:
+            return cells
+        simplified: list[tuple[int, int]] = [cells[0]]
+        idx = 0
+        while idx < len(cells) - 1:
+            next_idx = len(cells) - 1
+            while next_idx > idx + 1:
+                if self._line_is_clear(cells[idx], cells[next_idx], blocked):
+                    break
+                next_idx -= 1
+            simplified.append(cells[next_idx])
+            idx = next_idx
+        return simplified
+
+    def plan_path_astar(
+        self,
+        start_world: tuple[float, float],
+        goal_world: tuple[float, float],
+        robot_radius_m: float = 0.28,
+    ) -> list[tuple[float, float]] | None:
+        """Plan an 8-connected collision-free A* path in world XY coordinates."""
+        cls = self.classification()
+        inflated = self.inflated_obstacles(robot_radius_m=robot_radius_m)
+        occ = cls == 1
+        strict_blocked = inflated | (cls != 0)
+
+        sx, sy = self.world_to_cell(start_world[0], start_world[1])
+        gx, gy = self.world_to_cell(goal_world[0], goal_world[1])
+        if not self.in_bounds(sx, sy) or not self.in_bounds(gx, gy):
+            return None
+        if strict_blocked[gy, gx]:
+            return None
+
+        start_in_inflation = bool(strict_blocked[sy, sx])
+        neighbors = (
+            (1, 0, 1.0),
+            (-1, 0, 1.0),
+            (0, 1, 1.0),
+            (0, -1, 1.0),
+            (1, 1, math.sqrt(2.0)),
+            (1, -1, math.sqrt(2.0)),
+            (-1, 1, math.sqrt(2.0)),
+            (-1, -1, math.sqrt(2.0)),
+        )
+
+        open_heap: list[tuple[float, float, int, int]] = []
+        g_score: dict[tuple[int, int], float] = {(sx, sy): 0.0}
+        came_from: dict[tuple[int, int], tuple[int, int]] = {}
+        closed: set[tuple[int, int]] = set()
+
+        def _h(ix: int, iy: int) -> float:
+            return math.hypot(gx - ix, gy - iy)
+
+        heapq.heappush(open_heap, (_h(sx, sy), 0.0, sx, sy))
+        max_expansions = self.nx * self.ny
+        expansions = 0
+
+        while open_heap and expansions < max_expansions:
+            _, cur_g, cx, cy = heapq.heappop(open_heap)
+            cur = (cx, cy)
+            if cur in closed:
+                continue
+            closed.add(cur)
+            expansions += 1
+
+            if cx == gx and cy == gy:
+                raw_path: list[tuple[int, int]] = [cur]
+                while cur in came_from:
+                    cur = came_from[cur]
+                    raw_path.append(cur)
+                raw_path.reverse()
+                simplified = self._simplify_path(raw_path, strict_blocked)
+                return [self.cell_to_world(ix, iy) for ix, iy in simplified]
+
+            cur_in_inflation = bool(strict_blocked[cy, cx])
+            for dx, dy, step_cost in neighbors:
+                nx_, ny_ = cx + dx, cy + dy
+                if not self.in_bounds(nx_, ny_):
+                    continue
+                nxt = (nx_, ny_)
+                if nxt in closed or occ[ny_, nx_]:
+                    continue
+
+                is_blocked = bool(strict_blocked[ny_, nx_])
+                if is_blocked:
+                    # Allow escaping only if we started inside an inflation halo.
+                    if not (start_in_inflation and cur_in_inflation):
+                        continue
+                    extra_penalty = 3.0
+                else:
+                    extra_penalty = 0.0
+
+                # Prevent diagonal corner-cutting through occupied/inflated cells.
+                if dx != 0 and dy != 0 and not is_blocked:
+                    if strict_blocked[cy, nx_] or strict_blocked[ny_, cx]:
+                        continue
+
+                tentative_g = cur_g + step_cost + extra_penalty
+                if tentative_g < g_score.get(nxt, float("inf")):
+                    came_from[nxt] = cur
+                    g_score[nxt] = tentative_g
+                    heapq.heappush(
+                        open_heap,
+                        (tentative_g + _h(nx_, ny_), tentative_g, nx_, ny_),
+                    )
+
+        return None
+
+    def coverage_ratio(
+        self,
+        room_x_bounds: tuple[float, float],
+        room_y_bounds: tuple[float, float],
+    ) -> float:
+        """Return the fraction of interior room cells classified as known."""
+        cls = self.classification()
+        ix0, iy0 = self.world_to_cell(room_x_bounds[0], room_y_bounds[0])
+        ix1, iy1 = self.world_to_cell(room_x_bounds[1], room_y_bounds[1])
+        ix0 = max(0, ix0)
+        iy0 = max(0, iy0)
+        ix1 = min(self.nx - 1, ix1)
+        iy1 = min(self.ny - 1, iy1)
+        if ix1 < ix0 or iy1 < iy0:
+            return 0.0
+        roi = cls[iy0 : iy1 + 1, ix0 : ix1 + 1]
+        return float(np.mean(roi != -1))
+
+    def _world_to_canvas(self, x: float, y: float, size_px: int) -> tuple[int, int]:
+        scale_x = size_px / float(self.nx)
+        scale_y = size_px / float(self.ny)
+        gx = (float(x) - self.x_min) / self.resolution
+        gy = (float(y) - self.y_min) / self.resolution
+        px = int(round(gx * scale_x))
+        py = int(round((self.ny - gy) * scale_y))
+        return px, py
+
+    def render_map(
+        self,
+        drone_pos: np.ndarray | None = None,
+        drone_yaw: float = 0.0,
+        trail_world: Sequence[tuple[float, float]] = (),
+        frontiers: Sequence[FrontierCluster] = (),
+        planned_path: Sequence[tuple[float, float]] = (),
+        robot_radius_m: float = 0.28,
+        fov_deg: float = 70.0,
+        size_px: int = 480,
+    ) -> np.ndarray:
+        """Render a top-down RGB visualization of the occupancy grid (+Y up)."""
+        cls = self.classification()
+        inflated = self.inflated_obstacles(robot_radius_m=robot_radius_m)
+
+        base = np.empty((self.ny, self.nx, 3), dtype=np.uint8)
+        base[:, :] = (55, 60, 68)                         # unknown: dark slate
+        base[cls == 0] = (235, 238, 242)                  # free: light gray
+        base[(cls == 0) & inflated] = (244, 214, 206)     # inflation halo: soft peach
+        base[cls == 1] = (178, 42, 42)                    # occupied: crimson
+
+        canvas = cv2.resize(
+            base[::-1, :, :],
+            (size_px, size_px),
+            interpolation=cv2.INTER_NEAREST,
+        )
+
+        # Draw subtle 1m world grid lines.
+        x_max = self.x_min + self.nx * self.resolution
+        y_max = self.y_min + self.ny * self.resolution
+        for gx in range(int(math.ceil(self.x_min)), int(math.floor(x_max)) + 1):
+            p0 = self._world_to_canvas(gx, self.y_min, size_px)
+            p1 = self._world_to_canvas(gx, y_max, size_px)
+            cv2.line(canvas, p0, p1, (105, 112, 122), 1)
+        for gy in range(int(math.ceil(self.y_min)), int(math.floor(y_max)) + 1):
+            p0 = self._world_to_canvas(self.x_min, gy, size_px)
+            p1 = self._world_to_canvas(x_max, gy, size_px)
+            cv2.line(canvas, p0, p1, (105, 112, 122), 1)
+
+        # Trajectory trail (blue).
+        if len(trail_world) >= 2:
+            pts = np.array(
+                [self._world_to_canvas(x, y, size_px) for x, y in trail_world],
+                dtype=np.int32,
+            )
+            cv2.polylines(canvas, [pts], False, (45, 115, 230), 2, cv2.LINE_AA)
+
+        # Active A* planned path (green).
+        if len(planned_path) >= 2:
+            pts = np.array(
+                [self._world_to_canvas(x, y, size_px) for x, y in planned_path],
+                dtype=np.int32,
+            )
+            cv2.polylines(canvas, [pts], False, (35, 185, 75), 2, cv2.LINE_AA)
+            cv2.circle(canvas, tuple(pts[-1].tolist()), 5, (35, 185, 75), -1, cv2.LINE_AA)
+
+        # Frontier cluster targets (cyan dots).
+        for cluster in frontiers:
+            fp = self._world_to_canvas(cluster.target_world[0], cluster.target_world[1], size_px)
+            cv2.circle(canvas, fp, 4, (20, 195, 220), -1, cv2.LINE_AA)
+            cv2.circle(canvas, fp, 5, (20, 80, 100), 1, cv2.LINE_AA)
+
+        # Drone pose + translucent FOV cone.
+        if drone_pos is not None:
+            dx = float(drone_pos[0])
+            dy = float(drone_pos[1])
+            dp = self._world_to_canvas(dx, dy, size_px)
+            half_fov = math.radians(fov_deg * 0.5)
+            cone_len = 1.6
+            left_pt = self._world_to_canvas(
+                dx + cone_len * math.cos(drone_yaw + half_fov),
+                dy + cone_len * math.sin(drone_yaw + half_fov),
+                size_px,
+            )
+            right_pt = self._world_to_canvas(
+                dx + cone_len * math.cos(drone_yaw - half_fov),
+                dy + cone_len * math.sin(drone_yaw - half_fov),
+                size_px,
+            )
+            overlay = canvas.copy()
+            triangle = np.array([dp, left_pt, right_pt], dtype=np.int32)
+            cv2.fillConvexPoly(overlay, triangle, (255, 220, 80))
+            canvas = cv2.addWeighted(overlay, 0.22, canvas, 0.78, 0.0)
+
+            tip = self._world_to_canvas(
+                dx + 0.35 * math.cos(drone_yaw),
+                dy + 0.35 * math.sin(drone_yaw),
+                size_px,
+            )
+            cv2.arrowedLine(canvas, dp, tip, (250, 200, 30), 2, tipLength=0.45)
+            cv2.circle(canvas, dp, 6, (250, 200, 30), -1, cv2.LINE_AA)
+            cv2.circle(canvas, dp, 6, (30, 30, 30), 1, cv2.LINE_AA)
+
+        return canvas
+
+    def save(
+        self,
+        path_prefix: str | Path,
+        drone_pos: np.ndarray | None = None,
+        drone_yaw: float = 0.0,
+        trail_world: Sequence[tuple[float, float]] = (),
+    ) -> tuple[Path, Path]:
+        """Save rendered map ``<prefix>.png`` and raw log-odds ``<prefix>.npz``."""
+        prefix = Path(path_prefix)
+        prefix.parent.mkdir(parents=True, exist_ok=True)
+        png_path = prefix.with_suffix(".png")
+        npz_path = prefix.with_suffix(".npz")
+
+        rgb = self.render_map(
+            drone_pos=drone_pos,
+            drone_yaw=drone_yaw,
+            trail_world=trail_world,
+        )
+        cv2.imwrite(str(png_path), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+        np.savez_compressed(
+            npz_path,
+            log_odds=self.log_odds,
+            x_bounds=np.array(self.config.x_bounds, dtype=np.float64),
+            y_bounds=np.array(self.config.y_bounds, dtype=np.float64),
+            resolution_m=np.array([self.resolution], dtype=np.float64),
+        )
+        return png_path, npz_path
+
+
+def yaw_from_quaternion(quat: np.ndarray) -> float:
+    """Extract yaw angle (radians) from a PyBullet XYZW quaternion."""
+    _, _, yaw = p.getEulerFromQuaternion(np.asarray(quat, dtype=np.float64))
+    return float(yaw)

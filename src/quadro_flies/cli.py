@@ -11,6 +11,7 @@ from gym_pybullet_drones.utils.utils import sync
 
 from quadro_flies.envs.room_aviary import RoomAviary
 from quadro_flies.sim.demo_flight import run_demo_flight
+from quadro_flies.sim.explore_demo import run_explore_demo
 from quadro_flies.sim.pov_demo import run_pov_flow_demo, run_pov_manual_flight
 from quadro_flies.utils.device import select_device
 
@@ -123,6 +124,72 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Disable IMU rotational flow derotation to observe raw pitch/yaw coupling.",
     )
 
+    explore_parser = subparsers.add_parser(
+        "explore",
+        help="Run autonomous frontier-based 2D SLAM exploration and COLMAP export.",
+    )
+    explore_parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="Run without opening PyBullet or OpenCV GUI windows.",
+    )
+    explore_parser.add_argument(
+        "--manual",
+        action="store_true",
+        help="Start in manual flight mode (press M anytime to switch Auto/Manual).",
+    )
+    explore_parser.add_argument(
+        "--layout",
+        choices=("default", "cluttered"),
+        default="default",
+        help="Room obstacle preset (default: default).",
+    )
+    explore_parser.add_argument(
+        "--duration",
+        type=float,
+        default=45.0,
+        help="Max exploration duration in seconds for headless/no-wait runs (default: 45.0).",
+    )
+    explore_parser.add_argument(
+        "--speed",
+        type=float,
+        default=0.80,
+        help="Cruise velocity scale in (0, 1] (default: 0.80).",
+    )
+    explore_parser.add_argument(
+        "--width",
+        type=int,
+        default=240,
+        help="Onboard POV camera width in pixels (default: 240).",
+    )
+    explore_parser.add_argument(
+        "--height",
+        type=int,
+        default=180,
+        help="Onboard POV camera height in pixels (default: 180).",
+    )
+    explore_parser.add_argument(
+        "--resolution",
+        type=float,
+        default=0.05,
+        help="Occupancy grid cell resolution in meters (default: 0.05).",
+    )
+    explore_parser.add_argument(
+        "--save-map",
+        default=None,
+        help="Optional path prefix to save rendered 2D map PNG and raw log-odds NPZ.",
+    )
+    explore_parser.add_argument(
+        "--export-colmap",
+        default=None,
+        help="Optional directory to export COLMAP dataset and sparse_cloud.ply.",
+    )
+    explore_parser.add_argument(
+        "--no-wait",
+        action="store_true",
+        help="Close GUI windows automatically when duration ends.",
+    )
+
     return parser
 
 
@@ -215,6 +282,40 @@ def _cmd_pov_demo(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_explore(args: argparse.Namespace) -> int:
+    if args.manual and args.headless:
+        print("Error: --manual requires GUI windows (remove --headless).")
+        return 2
+    result = run_explore_demo(
+        gui=not args.headless,
+        manual_start=args.manual,
+        layout=args.layout,
+        duration_sec=args.duration,
+        speed_scale=args.speed,
+        width=args.width,
+        height=args.height,
+        resolution_m=args.resolution,
+        save_map_prefix=args.save_map,
+        export_colmap_dir=args.export_colmap,
+        wait_on_finish=not args.no_wait,
+    )
+    print(
+        f"Explore finished: frames={result.total_frames}, "
+        f"state={result.final_state.value}, "
+        f"coverage={result.coverage_ratio * 100:.1f}%, "
+        f"collisions={result.collisions}, "
+        f"completed={result.completed}, "
+        f"keyframes={result.keyframes_exported}"
+    )
+    if result.map_png_path is not None:
+        print(f"Saved map PNG: {result.map_png_path}")
+    if result.map_npz_path is not None:
+        print(f"Saved map NPZ: {result.map_npz_path}")
+    if result.colmap_dir is not None:
+        print(f"Exported COLMAP dataset: {result.colmap_dir}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -224,5 +325,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_env_check(args)
     if args.command == "pov-demo":
         return _cmd_pov_demo(args)
+    if args.command == "explore":
+        return _cmd_explore(args)
     parser.error(f"Unknown command: {args.command}")
     return 2
