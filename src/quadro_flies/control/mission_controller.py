@@ -73,6 +73,7 @@ class MissionConfig:
     altitude_dilation_m: float = 0.42
     altitude_lookahead_m: float = 0.45
     stuck_timeout_sec: float = 4.0
+    max_avoid_retries: int = 8
     relocalize_timeout_sec: float = 20.0
     stop_on_find: bool = True
     inspect_photos_per_waypoint: int = 2
@@ -116,6 +117,7 @@ class MissionController:
         self._inspect_photos_taken = 0
         self._recovery_timer = 0.0
         self._recovery_turn_dir = 1.0
+        self._avoid_retries = 0
         self._returning_home = False
         self._dock_settle_sec = 0.0
         self._dock_elapsed_sec = 0.0
@@ -151,6 +153,7 @@ class MissionController:
         self._inspect_photos_taken = 0
         self._recovery_timer = 0.0
         self._recovery_turn_dir = 1.0
+        self._avoid_retries = 0
         self._returning_home = False
         self._dock_settle_sec = 0.0
         self._dock_elapsed_sec = 0.0
@@ -487,9 +490,18 @@ class MissionController:
                     self._progress_time = self._time_sec
                     self.state = MissionState.RETURN_HOME
                 else:
+                    # Replan to the interrupted waypoint: an empty path means "arrived".
                     self._active_path = []
                     self._active_path_3d = []
-                    self.state = MissionState.NAVIGATE_WAYPOINT
+                    # Give up (without marking it visited) if it stays blocked.
+                    self._avoid_retries += 1
+                    if self._active_wp is not None:
+                        if self._avoid_retries <= cfg.max_avoid_retries:
+                            self._queue.insert(0, self._active_wp)
+                        else:
+                            self._avoid_retries = 0
+                        self._active_wp = None
+                    self.state = MissionState.PLAN_WAYPOINT
 
         elif self.state == MissionState.PLAN_WAYPOINT:
             action = self._velocity_action(0.0, 0.0, float(pos[2]), is_3d=use_3d)
@@ -707,6 +719,7 @@ class MissionController:
                 return self._velocity_action(0.0, 0.0, float(pos[2]), is_3d=use_3d)
             else:
                 self._active_wp = None
+                self._avoid_retries = 0
                 self._active_path = []
                 self._active_path_3d = []
                 self.state = MissionState.PLAN_WAYPOINT
@@ -737,6 +750,7 @@ class MissionController:
                 else:
                     if self._active_wp is not None:
                         self.waypoints_visited.append(self._active_wp.name)
+                    self._avoid_retries = 0
                     self._inspect_accum = 0.0
                     self._inspect_photos_taken = 0
                     self.state = MissionState.INSPECT_WAYPOINT
@@ -780,6 +794,7 @@ class MissionController:
             else:
                 if self._active_wp is not None:
                     self.waypoints_visited.append(self._active_wp.name)
+                self._avoid_retries = 0
                 self._inspect_accum = 0.0
                 self._inspect_photos_taken = 0
                 self.state = MissionState.INSPECT_WAYPOINT

@@ -409,6 +409,9 @@ class VisualSlamSystem:
                         self.keyframes[idx].pose = opt_pose
 
                     opt_latest = self.pose_graph.nodes[kf_id]
+                    # VO continues from the corrected pose, so the next odometry edge must
+                    # start there too; otherwise it would encode the correction as motion.
+                    new_kf.odom_pose = opt_latest
                     self.vo.apply_pose_correction(opt_latest.x, opt_latest.y, opt_latest.yaw)
                     drone_pos = np.array(
                         [opt_latest.x, opt_latest.y, float(drone_pos[2])],
