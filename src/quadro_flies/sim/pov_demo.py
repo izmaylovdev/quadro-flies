@@ -60,6 +60,9 @@ class _ManualInput:
     from_pybullet_hold: bool = False
     from_cv_pulse: bool = False
     yaw_delta: float = 0.0
+    yaw_dir: float = 0.0
+    from_pb_yaw_hold: bool = False
+    from_cv_yaw_pulse: bool = False
     hover: bool = False
     toggle_gimbal: bool = False
     reset: bool = False
@@ -97,7 +100,10 @@ def parse_manual_inputs(pb_events: dict[int, int], cv_key_ex: int) -> _ManualInp
     by = 0.0
     bz = 0.0
     yaw_delta = 0.0
+    yaw_dir = 0.0
     from_pb_hold = False
+    from_pb_yaw_hold = False
+    from_cv_yaw_pulse = False
     hover = False
     toggle_gimbal = False
     reset = False
@@ -122,10 +128,18 @@ def parse_manual_inputs(pb_events: dict[int, int], cv_key_ex: int) -> _ManualInp
             bz += dz
             from_pb_hold = True
 
-    if pb_events.get(ord("h"), 0) & p.KEY_IS_DOWN:
+    if (pb_events.get(ord("h"), 0) & p.KEY_IS_DOWN) or (
+        pb_events.get(ord("z"), 0) & p.KEY_IS_DOWN
+    ):
         yaw_delta += 0.06
-    if pb_events.get(ord("k"), 0) & p.KEY_IS_DOWN:
+        yaw_dir += 1.0
+        from_pb_yaw_hold = True
+    if (pb_events.get(ord("k"), 0) & p.KEY_IS_DOWN) or (
+        pb_events.get(ord("c"), 0) & p.KEY_IS_DOWN
+    ):
         yaw_delta -= 0.06
+        yaw_dir -= 1.0
+        from_pb_yaw_hold = True
 
     if pb_events.get(ord(" "), 0) & p.KEY_WAS_TRIGGERED:
         hover = True
@@ -164,19 +178,31 @@ def parse_manual_inputs(pb_events: dict[int, int], cv_key_ex: int) -> _ManualInp
                 toggle_gimbal = True
             elif ch == "r":
                 reset = True
-            elif ch == "h":
+            elif ch in ("h", "z"):
                 yaw_delta += 0.08
-            elif ch == "k":
+                if not from_pb_yaw_hold:
+                    yaw_dir = 1.0
+                    from_cv_yaw_pulse = True
+            elif ch in ("k", "c"):
                 yaw_delta -= 0.08
+                if not from_pb_yaw_hold:
+                    yaw_dir = -1.0
+                    from_cv_yaw_pulse = True
             elif ch in _ASCII_DIR_MAP and not from_pb_hold:
                 body_dir = _ASCII_DIR_MAP[ch]
                 from_cv_pulse = True
+
+    if from_pb_yaw_hold:
+        yaw_dir = float(np.sign(yaw_dir))
 
     return _ManualInput(
         body_dir=body_dir,
         from_pybullet_hold=from_pb_hold and body_dir is not None,
         from_cv_pulse=from_cv_pulse,
         yaw_delta=yaw_delta,
+        yaw_dir=yaw_dir,
+        from_pb_yaw_hold=from_pb_yaw_hold and yaw_dir != 0.0,
+        from_cv_yaw_pulse=from_cv_yaw_pulse,
         hover=hover,
         toggle_gimbal=toggle_gimbal,
         reset=reset,
@@ -212,7 +238,7 @@ def _ramp_factor(local_step: int, total_steps: int, ramp_steps: int) -> float:
     return float(max(0.0, min(1.0, up, down)))
 
 
-def _step_pid_substeps(
+def step_pid_substeps(
     env: RoomAviary,
     action: np.ndarray,
     substeps: int = PID_SUBSTEPS,
@@ -227,6 +253,9 @@ def _step_pid_substeps(
         if terminated or truncated:
             break
     return terminated, truncated
+
+
+_step_pid_substeps = step_pid_substeps
 
 
 def _write_metadata(
@@ -668,7 +697,11 @@ def run_pov_manual_flight(
         smoothed_world_vel = np.zeros(3, dtype=np.float64)
         desired_yaw = 0.0
         current_target_yaw = 0.0
+        active_yaw_dir = 0.0
+        cv_yaw_dir = 0.0
         last_cv_cmd_time = 0.0
+        last_cv_yaw_time = 0.0
+        manual_yaw_rate = 1.5
 
         while True:
             if not p.isConnected(env.CLIENT):
@@ -679,7 +712,8 @@ def run_pov_manual_flight(
             sin_y = float(np.sin(yaw))
 
             # Smoothly interpolate target yaw to avoid jerky turns.
-            current_target_yaw += 0.25 * (desired_yaw - current_target_yaw)
+            desired_yaw += active_yaw_dir * manual_yaw_rate * vision_dt
+            current_target_yaw += 0.35 * (desired_yaw - current_target_yaw)
             env.set_target_yaw(current_target_yaw)
 
             # Rotate body-frame command (+X forward, +Y left, +Z up) into world frame.
@@ -792,6 +826,9 @@ def run_pov_manual_flight(
                 active_body[:] = 0.0
                 cv_body_dir[:] = 0.0
                 smoothed_world_vel[:] = 0.0
+                active_yaw_dir = 0.0
+                cv_yaw_dir = 0.0
+                desired_yaw = yaw
             elif inp.toggle_gimbal:
                 camera.set_stabilize_horizon(not camera.config.stabilize_horizon)
                 detector.reset()
@@ -805,8 +842,22 @@ def run_pov_manual_flight(
                 smoothed_world_vel[:] = 0.0
                 desired_yaw = 0.0
                 current_target_yaw = 0.0
+                active_yaw_dir = 0.0
+                cv_yaw_dir = 0.0
             else:
-                desired_yaw += inp.yaw_delta
+                if inp.from_pb_yaw_hold:
+                    active_yaw_dir = inp.yaw_dir
+                    cv_yaw_dir = 0.0
+                elif inp.from_cv_yaw_pulse:
+                    cv_yaw_dir = inp.yaw_dir
+                    active_yaw_dir = cv_yaw_dir
+                    last_cv_yaw_time = now
+                elif (now - last_cv_yaw_time) <= hold_sec and cv_yaw_dir != 0.0:
+                    active_yaw_dir = cv_yaw_dir
+                else:
+                    active_yaw_dir = 0.0
+                    cv_yaw_dir = 0.0
+
                 if inp.from_pybullet_hold and inp.body_dir is not None:
                     active_body = np.array(inp.body_dir, dtype=np.float64)
                     cv_body_dir[:] = 0.0

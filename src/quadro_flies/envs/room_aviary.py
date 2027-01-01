@@ -33,6 +33,7 @@ class RoomConfig:
     start_xyz: tuple[float, float, float] = (-1.5, 0.0, 0.5)
     goal_xyz: tuple[float, float, float] = (1.5, 0.0, 1.0)
     goal_radius: float = 0.25
+    terminate_on_goal: bool = True
     episode_len_sec: float = 10.0
     include_walls: bool = True
     wall_thickness: float = 0.08
@@ -295,7 +296,10 @@ class RoomAviary(BaseRLAviary):
         state = self._getDroneStateVector(0)
         pos = state[0:3]
         return (
-            self._distance_to_goal(pos) <= self.config.goal_radius
+            (
+                self.config.terminate_on_goal
+                and self._distance_to_goal(pos) <= self.config.goal_radius
+            )
             or self._has_collision()
             or self._is_out_of_bounds(pos)
         )
