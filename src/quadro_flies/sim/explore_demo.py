@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -193,6 +195,58 @@ def make_room_config(layout: str, episode_len_sec: float) -> RoomConfig:
     )
 
 
+@dataclass(frozen=True)
+class ExploreView:
+    """Live state handed to an ``on_view`` callback after every vision step.
+
+    The renderers read the live maps, so call them only from inside the callback.
+    """
+
+    pov_rgb: np.ndarray
+    timestamp_sec: float
+    state_label: str
+    coverage_ratio: float
+    drone_pos: np.ndarray
+    pose_error_m: float | None
+    keyframes: int
+    loop_closures: int
+    collisions: int
+    render_map: Callable[[int], np.ndarray]
+    drone_yaw: float
+    trail: Sequence[tuple[float, float, float]]
+    voxels: Callable[[], tuple[np.ndarray, np.ndarray]] | None  # occupied points and colours
+    voxel_size_m: float
+
+
+def render_explore_map(
+    grid: OccupancyGrid,
+    voxel_grid: VoxelGrid | None,
+    frontiers: Sequence[FrontierCluster],
+    planned_path: Sequence[tuple[float, float]],
+    frontiers_3d: Sequence[FrontierCluster3D],
+    planned_path_3d: Sequence[tuple[float, float, float]],
+    robot_radius_m: float,
+    size_px: int = 480,
+    **common: Any,
+) -> np.ndarray:
+    """Render the 3D map's altitude slice when there is one, else the 2D/2.5D map."""
+    if voxel_grid is not None:
+        return voxel_grid.render_slice_map(
+            frontiers_3d=frontiers_3d,
+            planned_path_3d=planned_path_3d,
+            robot_radius_xy_m=robot_radius_m,
+            size_px=size_px,
+            **common,
+        )
+    return grid.render_map(
+        frontiers=frontiers,
+        planned_path=planned_path,
+        robot_radius_m=robot_radius_m,
+        size_px=size_px,
+        **common,
+    )
+
+
 def render_explore_dashboard(
     pov_rgb: np.ndarray,
     estimate: FlowEstimate,
@@ -235,36 +289,24 @@ def render_explore_dashboard(
     left_w = max(1, int(round(lw * (panel_height / float(lh)))))
     left = cv2.resize(left_raw, (left_w, panel_height), interpolation=cv2.INTER_LINEAR)
 
-    if voxel_grid is not None:
-        right = voxel_grid.render_slice_map(
-            drone_pos=drone_pos,
-            drone_yaw=drone_yaw,
-            trail_world=trail_world,
-            frontiers_3d=frontiers_3d,
-            planned_path_3d=planned_path_3d,
-            robot_radius_xy_m=robot_radius_m,
-            fov_deg=fov_deg,
-            size_px=panel_height,
-            gt_trail_world=gt_trail_world,
-            gt_drone_pos=gt_drone_pos,
-            loop_closure_segments=loop_closure_segments,
-            home_pos=home_pos,
-        )
-    else:
-        right = grid.render_map(
-            drone_pos=drone_pos,
-            drone_yaw=drone_yaw,
-            trail_world=trail_world,
-            frontiers=frontiers,
-            planned_path=planned_path,
-            robot_radius_m=robot_radius_m,
-            fov_deg=fov_deg,
-            size_px=panel_height,
-            gt_trail_world=gt_trail_world,
-            gt_drone_pos=gt_drone_pos,
-            loop_closure_segments=loop_closure_segments,
-            home_pos=home_pos,
-        )
+    right = render_explore_map(
+        grid=grid,
+        drone_pos=drone_pos,
+        drone_yaw=drone_yaw,
+        trail_world=trail_world,
+        frontiers=frontiers,
+        planned_path=planned_path,
+        robot_radius_m=robot_radius_m,
+        fov_deg=fov_deg,
+        size_px=panel_height,
+        gt_trail_world=gt_trail_world,
+        gt_drone_pos=gt_drone_pos,
+        loop_closure_segments=loop_closure_segments,
+        home_pos=home_pos,
+        voxel_grid=voxel_grid,
+        frontiers_3d=frontiers_3d,
+        planned_path_3d=planned_path_3d,
+    )
 
     body = np.hstack([left, right])
     total_w = body.shape[1]
@@ -332,6 +374,7 @@ def run_explore_demo(
     enable_3d: bool | None = None,
     voxel_resolution_m: float = 0.10,
     save_voxel_ply: str | Path | None = None,
+    on_view: Callable[[ExploreView], bool] | None = None,
 ) -> ExploreResult:
     """Run autonomous frontier-based SLAM mapping with optional COLMAP export."""
     if pose_source not in ("slam", "vo", "gt"):
@@ -914,12 +957,61 @@ def run_explore_demo(
 
                 sync(vision_step, start_time, vision_dt)
             else:
+                if on_view is not None:
+                    map_view = partial(
+                        render_explore_map,
+                        grid,
+                        voxel_grid,
+                        frontiers,
+                        active_path,
+                        frontiers_3d,
+                        active_path_3d,
+                        explorer_cfg.robot_radius_m,
+                        drone_pos=drone_pos,
+                        drone_yaw=drone_yaw,
+                        trail_world=trail,
+                        fov_deg=camera.config.fov_deg,
+                        gt_trail_world=gt_trail if slam is not None else (),
+                        gt_drone_pos=gt_pos if slam is not None else None,
+                        loop_closure_segments=(
+                            slam.loop_closure_segments() if slam is not None else ()
+                        ),
+                        home_pos=home_xy,
+                    )
+                    view = ExploreView(
+                        pov_rgb=frame.rgb,
+                        timestamp_sec=frame.timestamp_sec,
+                        state_label=state_label,
+                        coverage_ratio=last_coverage,
+                        drone_pos=drone_pos.copy(),
+                        pose_error_m=(
+                            float(np.linalg.norm(drone_pos[:2] - gt_pos[:2]))
+                            if slam is not None
+                            else None
+                        ),
+                        keyframes=len(slam.keyframes) if slam is not None else 0,
+                        loop_closures=len(slam.loop_events) if slam is not None else 0,
+                        collisions=collisions,
+                        render_map=map_view,
+                        drone_yaw=float(drone_yaw),
+                        trail=trail_3d,
+                        voxels=(
+                            voxel_grid.occupied_points_and_colors
+                            if voxel_grid is not None
+                            else None
+                        ),
+                        voxel_size_m=voxel_grid.resolution if voxel_grid is not None else 0.0,
+                    )
+                    if not on_view(view):
+                        break
+                    sync(vision_step, start_time, vision_dt)
                 if terminated or truncated:
                     break
                 if completed:
                     break
     except KeyboardInterrupt:
-        pass
+        if on_view is not None:
+            raise
     finally:
         if gui:
             cv2.destroyAllWindows()

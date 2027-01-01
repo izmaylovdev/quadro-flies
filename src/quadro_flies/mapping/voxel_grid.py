@@ -787,7 +787,7 @@ class VoxelGrid:
 
         return None
 
-    def _occupied_points_and_colors(self) -> tuple[np.ndarray, np.ndarray]:
+    def occupied_points_and_colors(self) -> tuple[np.ndarray, np.ndarray]:
         probs = self.probabilities()
         zs, ys, xs = np.nonzero(probs >= self.config.occ_threshold)
         if xs.size == 0:
@@ -818,7 +818,7 @@ class VoxelGrid:
 
     def export_ply(self, path: str | Path) -> Path:
         """Export occupied 3D voxels with fused RGB colors to an ASCII PLY file."""
-        pts, colors = self._occupied_points_and_colors()
+        pts, colors = self.occupied_points_and_colors()
         return write_ply_xyz_rgb(path, pts, colors)
 
     def _world_to_canvas_xy(
@@ -1064,7 +1064,7 @@ class VoxelGrid:
     ) -> np.ndarray:
         """Render a painter's-algorithm colored isometric 3D voxel snapshot."""
         img = np.full((height_px, width_px, 3), (30, 34, 42), dtype=np.uint8)
-        pts, colors = self._occupied_points_and_colors()
+        pts, colors = self.occupied_points_and_colors()
 
         # Skip the two front-facing perimeter walls so the interior is clearly visible.
         if pts.shape[0] > 0:

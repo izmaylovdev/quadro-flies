@@ -75,6 +75,63 @@ You can also invoke the CLI via `python -m quadro_flies <subcommand>`.
 
 ---
 
+## Live Dashboard
+
+Watch the video and the map being built, side by side in a browser:
+
+```bash
+quadro-flies ui                       # autonomous flight in the simulator, video + map
+quadro-flies ui 0                     # webcam, video + sparse map
+quadro-flies ui rtsp://host:554/live  # any other source from "Real Cameras" below
+```
+
+In the 3D map, drag to rotate, scroll to zoom, and right-drag (or Shift-drag) to move. Touch and the
+keyboard (arrows, `+`, `-`, `0`) work too.
+
+The page is only reachable from this computer. `--host 0.0.0.0` opens it to the network, with no
+password.
+
+Real cameras are mapped from plain video with classical monocular SLAM (corner tracking, bundle
+adjustment, ORB place recognition; no ML and no depth sensor):
+
+- **Start by moving the camera slowly sideways.** Turning on the spot gives no depth, so it can't
+  start or extend the map.
+- **Scale is arbitrary.** Shape and proportions are right, but one camera can't measure meters.
+- **Blank walls give no points**, so the map is a point cloud, not free space a drone can plan in.
+- **Keep the zoom fixed and calibrate the lens.** A wrong lens makes turning look like travelling
+  and produces a convincing but false map. `zr10` uses built-in values for the lens zoomed fully
+  out; for other cameras pass `--calibration`. Without one, the field of view starts from `--hfov`
+  and is refined a little, and lens distortion is ignored.
+- If tracking is lost, point the camera back at a place it has already mapped. Otherwise a new,
+  separate map piece starts after about a second, and a recording ends by showing the largest.
+- A phone video works as it is, upright or sideways. Bare walls and fast turns lose tracking.
+
+---
+
+## Real Cameras
+
+Preview a webcam, recorded video, or IP camera exactly as vision code will receive it:
+
+```bash
+quadro-flies video-preview 0                                # webcam number, or /dev/videoN
+quadro-flies video-preview flight.mp4                       # every frame, in order
+quadro-flies video-preview rtsp://user:pass@host:554/live   # IP camera, newest frame only
+quadro-flies video-preview zr10                             # SIYI ZR10 at its default address
+```
+
+Calibrate each camera once per resolution and zoom level, using a printed chessboard with 9x6
+inner corners, then pass the result to the preview to remove lens distortion:
+
+```bash
+quadro-flies calibrate-camera 0 --capture-size 1280x720 --output calibration/webcam.json
+quadro-flies video-preview 0 --capture-size 1280x720 --calibration calibration/webcam.json --width 320
+```
+
+These sources provide RGB only. `quadro-flies ui` maps them with monocular SLAM; the RGB-D SLAM and
+the autonomous explorer still need depth.
+
+---
+
 ## Cross-Platform Notes
 
 - **macOS Retina blank window:** If the PyBullet GUI opens blank/white on a HiDPI display, slightly resize the window once to trigger a redraw.
