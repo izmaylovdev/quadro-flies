@@ -1,5 +1,6 @@
 """Classical autonomous flight controllers."""
 
+from quadro_flies.control.battery import BatteryConfig, BatteryMonitor, BatteryState
 from quadro_flies.control.mission_controller import (
     MissionCommand,
     MissionConfig,
@@ -15,6 +16,9 @@ from quadro_flies.control.vacuum_explorer import (
 )
 
 __all__ = [
+    "BatteryConfig",
+    "BatteryMonitor",
+    "BatteryState",
     "ExplorerCommand",
     "ExplorerConfig",
     "ExplorerState",

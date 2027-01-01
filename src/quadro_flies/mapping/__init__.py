@@ -24,6 +24,7 @@ from quadro_flies.mapping.colmap_verify import (
     ReconstructionReport,
     run_colmap_verification,
 )
+from quadro_flies.mapping.ekf import DroneStateEKF, EKFConfig, EKFState
 from quadro_flies.mapping.geometry import (
     backproject_depth_to_world,
     camera_to_world_rotation,
@@ -96,6 +97,9 @@ __all__ = [
     "ColmapVerifyConfig",
     "ColmapVerifyResult",
     "DEFAULT_LAYOUT_WAYPOINTS",
+    "DroneStateEKF",
+    "EKFConfig",
+    "EKFState",
     "FrontierCluster",
     "FrontierCluster3D",
     "LoopClosureEvent",
