@@ -16,6 +16,7 @@ import pybullet as p
 from gym_pybullet_drones.utils.utils import sync
 
 from quadro_flies.control.battery import BatteryConfig, BatteryMonitor
+from quadro_flies.control.trajectory import TrajectoryMetrics, compute_trajectory_metrics
 from quadro_flies.control.vacuum_explorer import (
     ExplorerConfig,
     ExplorerState,
@@ -110,6 +111,7 @@ class ExploreResult:
     low_battery_rth_triggered: bool = False
     ekf_enabled: bool = False
     ekf_final_gyro_bias_deg_s: float = 0.0
+    trajectory_metrics: TrajectoryMetrics | None = None
 
 
 def make_dynamic_obstacles(layout: str) -> tuple[DynamicObstacleSpec, ...]:
@@ -365,6 +367,7 @@ def render_explore_dashboard(
     battery_pct: float | None = None,
     battery_voltage_v: float | None = None,
     low_battery_triggered: bool = False,
+    lookahead_point: tuple[float, float] | None = None,
 ) -> np.ndarray:
     """Compose a side-by-side RGB dashboard: POV + Optical Flow | 2D/2.5D/3D SLAM Map."""
     left_raw = render_flow_overlay(
@@ -395,6 +398,7 @@ def render_explore_dashboard(
         voxel_grid=voxel_grid,
         frontiers_3d=frontiers_3d,
         planned_path_3d=planned_path_3d,
+        lookahead_point=lookahead_point,
     )
 
     body = np.hstack([left, right])
@@ -471,12 +475,19 @@ def run_explore_demo(
     enable_ekf: bool | None = None,
     battery_hover_sec: float = 240.0,
     dynamic_obstacles: bool = False,
+    trajectory_mode: str = "min_snap",
     on_view: Callable[[ExploreView], bool] | None = None,
 ) -> ExploreResult:
     """Run autonomous frontier-based SLAM mapping with optional COLMAP export."""
     if pose_source not in ("slam", "vo", "gt"):
         raise ValueError(
             f"Unknown pose_source {pose_source!r}; expected 'slam', 'vo', or 'gt'."
+        )
+    traj_mode = str(trajectory_mode).replace("-", "_").lower()
+    if traj_mode not in ("min_snap", "cubic", "discrete"):
+        raise ValueError(
+            f"Unknown trajectory_mode {trajectory_mode!r}; "
+            "expected 'min-snap', 'cubic', or 'discrete'."
         )
     noise_cfg = (
         sensor_noise
@@ -540,6 +551,8 @@ def run_explore_demo(
         enable_return_to_home=enable_rth,
         target_coverage=(0.90 if use_3d else 0.97),
         enable_dynamic_avoidance=dynamic_obstacles,
+        enable_smooth_pursuit=(traj_mode != "discrete"),
+        spline_type=("cubic" if traj_mode == "cubic" else "min_snap"),
     )
     explorer = VacuumExplorer(config=explorer_cfg)
 
@@ -603,6 +616,10 @@ def run_explore_demo(
     gt_trail: list[tuple[float, float]] = []
     est_history: list[tuple[float, float, float]] = []
     gt_history: list[tuple[float, float, float]] = []
+    gt_positions_xyz: list[tuple[float, float, float]] = []
+    nav_mask: list[bool] = []
+    cte_samples: list[float] = []
+    last_lookahead_xy: tuple[float, float] | None = None
     map_png_path: Path | None = None
     map_npz_path: Path | None = None
     trajectory_png_path: Path | None = None
@@ -1009,13 +1026,29 @@ def run_explore_demo(
                 frontiers = cmd.frontiers
                 active_path_3d = cmd.active_path_3d
                 frontiers_3d = cmd.frontiers_3d
+                last_lookahead_xy = (
+                    None
+                    if cmd.lookahead_point is None
+                    else (float(cmd.lookahead_point[0]), float(cmd.lookahead_point[1]))
+                )
                 ahead_depth = cmd.min_depth_ahead_m
                 last_coverage = cmd.coverage_ratio
                 last_state = cmd.state
+                if cmd.cross_track_error_m is not None and cmd.state in (
+                    ExplorerState.NAVIGATE,
+                    ExplorerState.RETURN_HOME,
+                ):
+                    cte_samples.append(float(cmd.cross_track_error_m))
                 if cmd.state == ExplorerState.COMPLETE:
                     completed = True
                 mode_label = "AUTO"
                 state_label = cmd.state.value
+
+            gt_positions_xyz.append((float(gt_pos[0]), float(gt_pos[1]), float(gt_pos[2])))
+            nav_mask.append(
+                (not manual_mode)
+                and last_state in (ExplorerState.NAVIGATE, ExplorerState.RETURN_HOME)
+            )
 
             # Battery update & automatic Low-Battery Return-to-Home trigger.
             if battery.enabled:
@@ -1129,6 +1162,7 @@ def run_explore_demo(
                     battery_pct=(last_bat_pct if battery.enabled else None),
                     battery_voltage_v=(last_bat_v if battery.enabled else None),
                     low_battery_triggered=low_bat_triggered,
+                    lookahead_point=last_lookahead_xy,
                 )
                 cv2.imshow(
                     EXPLORE_WINDOW_NAME,
@@ -1392,6 +1426,12 @@ def run_explore_demo(
     )
     low_obstacle_cells = int(np.sum(grid.low_obstacles_mask()))
     voxel_occupied_count = voxel_grid.occupied_voxel_count() if voxel_grid is not None else 0
+    traj_metrics = compute_trajectory_metrics(
+        positions_xyz=gt_positions_xyz,
+        dt=vision_dt,
+        cross_track_errors_m=cte_samples,
+        nav_mask=nav_mask,
+    )
 
     return ExploreResult(
         total_frames=total_frames,
@@ -1423,4 +1463,5 @@ def run_explore_demo(
         ekf_final_gyro_bias_deg_s=(
             math.degrees(ekf.state.gyro_bias_z) if ekf is not None else 0.0
         ),
+        trajectory_metrics=traj_metrics,
     )

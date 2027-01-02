@@ -742,6 +742,7 @@ class OccupancyGrid:
         loop_closure_segments: Sequence[tuple[tuple[float, float], tuple[float, float]]] = (),
         home_pos: tuple[float, float] | None = None,
         dynamic_obstacles: Sequence[tuple[float, float]] = (),
+        lookahead_point: tuple[float, float] | None = None,
     ) -> np.ndarray:
         """Render a top-down RGB visualization of the occupancy grid (+Y up)."""
         cls = self.classification()
@@ -831,7 +832,7 @@ class OccupancyGrid:
             )
             cv2.polylines(canvas, [pts], False, trail_color, 2, cv2.LINE_AA)
 
-        # Active A* planned path (green).
+        # Active A* / smooth spline planned path (green).
         if len(planned_path) >= 2:
             pts = np.array(
                 [self._world_to_canvas(x, y, canvas_w, canvas_h) for x, y in planned_path],
@@ -839,6 +840,14 @@ class OccupancyGrid:
             )
             cv2.polylines(canvas, [pts], False, (35, 185, 75), 2, cv2.LINE_AA)
             cv2.circle(canvas, tuple(pts[-1].tolist()), 5, (35, 185, 75), -1, cv2.LINE_AA)
+
+        # Lookahead pursuit "carrot" ring (cyan-green).
+        if lookahead_point is not None:
+            lp = self._world_to_canvas(
+                lookahead_point[0], lookahead_point[1], canvas_w, canvas_h
+            )
+            cv2.circle(canvas, lp, 6, (20, 235, 190), 2, cv2.LINE_AA)
+            cv2.circle(canvas, lp, 2, (20, 235, 190), -1, cv2.LINE_AA)
 
         # Frontier cluster targets (cyan dots).
         for cluster in frontiers:

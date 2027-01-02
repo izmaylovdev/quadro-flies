@@ -9,6 +9,14 @@ from enum import Enum
 
 import numpy as np
 
+from quadro_flies.control.pursuit import LookaheadPursuitController, PursuitConfig
+from quadro_flies.control.trajectory import (
+    SmoothTrajectory,
+    TrajectoryConfig,
+    generate_smooth_trajectory,
+    make_grid_safety_checker,
+    make_voxel_safety_checker,
+)
 from quadro_flies.control.vacuum_explorer import (
     _apply_proximity_repulsion,
     _depth_sector_stats,
@@ -77,6 +85,10 @@ class MissionConfig:
     relocalize_timeout_sec: float = 20.0
     stop_on_find: bool = True
     inspect_photos_per_waypoint: int = 2
+    enable_smooth_pursuit: bool = True
+    spline_type: str = "min_snap"
+    lookahead_min_m: float = 0.35
+    lookahead_max_m: float = 0.85
 
 
 @dataclass(frozen=True)
@@ -91,6 +103,8 @@ class MissionCommand:
     active_path_3d: tuple[tuple[float, float, float], ...]
     min_depth_ahead_m: float
     capture_photo_tag: str | None = None
+    lookahead_point: tuple[float, float, float] | None = None
+    cross_track_error_m: float | None = None
 
 
 class MissionController:
@@ -126,6 +140,103 @@ class MissionController:
         self._prev_ahead_m: float | None = None
         self._prev_yaw: float | None = None
         self._dyn_close_streak: int = 0
+        self._active_trajectory: SmoothTrajectory | None = None
+        self._pursuit = LookaheadPursuitController(
+            PursuitConfig(
+                lookahead_min_m=self.config.lookahead_min_m,
+                lookahead_max_m=self.config.lookahead_max_m,
+                goal_tol_m=self.config.waypoint_tol_m,
+                goal_z_tol_m=self.config.z_waypoint_tol_m,
+            )
+        )
+        self._last_lookahead: tuple[float, float, float] | None = None
+        self._last_cte: float | None = None
+
+    def _clear_active_trajectory(self) -> None:
+        self._active_trajectory = None
+        self._pursuit.reset()
+        self._last_lookahead = None
+        self._last_cte = None
+
+    def _set_path_25d(
+        self,
+        pos_xy: tuple[float, float],
+        path: list[tuple[float, float]],
+        grid: OccupancyGrid,
+        cur_z: float,
+    ) -> None:
+        cfg = self.config
+        if not cfg.enable_smooth_pursuit or not path:
+            self._active_path = list(path)
+            self._active_path_3d = []
+            self._clear_active_trajectory()
+            return
+        pts = list(path)
+        if math.hypot(pts[0][0] - pos_xy[0], pts[0][1] - pos_xy[1]) > 0.05:
+            pts.insert(0, pos_xy)
+        v_prev = self._pursuit._prev_vxy
+        traj = generate_smooth_trajectory(
+            pts,
+            config=TrajectoryConfig(
+                spline_type=cfg.spline_type,
+                nominal_speed_m_s=max(0.35, float(cfg.cruise_speed_scale) * 0.85),
+                min_flight_z_m=cfg.min_flight_z_m,
+                max_flight_z_m=cfg.max_flight_z_m,
+            ),
+            is_point_safe=make_grid_safety_checker(grid, robot_radius_m=cfg.robot_radius_m),
+            initial_velocity=(float(v_prev[0]), float(v_prev[1]), 0.0),
+            default_z=cur_z,
+            is_3d=False,
+        )
+        self._active_trajectory = traj
+        self._pursuit.reset(initial_vel_xy=(float(v_prev[0]), float(v_prev[1])))
+        self._active_path = list(traj.points_xy())
+        self._active_path_3d = []
+        self._last_lookahead = None
+        self._last_cte = None
+
+    def _set_path_3d(
+        self,
+        pos_xyz: tuple[float, float, float],
+        path: list[tuple[float, float, float]],
+        voxel_grid: VoxelGrid,
+    ) -> None:
+        cfg = self.config
+        if not cfg.enable_smooth_pursuit or not path:
+            self._active_path_3d = list(path)
+            self._active_path = [(p[0], p[1]) for p in path]
+            self._clear_active_trajectory()
+            return
+        pts = list(path)
+        dx0 = pts[0][0] - pos_xyz[0]
+        dy0 = pts[0][1] - pos_xyz[1]
+        dz0 = pts[0][2] - pos_xyz[2]
+        if math.sqrt(dx0 * dx0 + dy0 * dy0 + dz0 * dz0) > 0.05:
+            pts.insert(0, pos_xyz)
+        v_prev = self._pursuit._prev_vxy
+        traj = generate_smooth_trajectory(
+            pts,
+            config=TrajectoryConfig(
+                spline_type=cfg.spline_type,
+                nominal_speed_m_s=max(0.35, float(cfg.cruise_speed_scale) * 0.85),
+                min_flight_z_m=cfg.min_flight_z_m,
+                max_flight_z_m=cfg.max_flight_z_m,
+            ),
+            is_point_safe=make_voxel_safety_checker(
+                voxel_grid,
+                robot_radius_xy_m=cfg.robot_radius_m,
+                robot_radius_z_m=cfg.robot_radius_z_m,
+            ),
+            initial_velocity=(float(v_prev[0]), float(v_prev[1]), 0.0),
+            default_z=pos_xyz[2],
+            is_3d=True,
+        )
+        self._active_trajectory = traj
+        self._pursuit.reset(initial_vel_xy=(float(v_prev[0]), float(v_prev[1])))
+        self._active_path_3d = list(traj.points_xyz())
+        self._active_path = list(traj.points_xy())
+        self._last_lookahead = None
+        self._last_cte = None
 
     def reset(
         self,
@@ -162,6 +273,7 @@ class MissionController:
         self._prev_ahead_m = None
         self._prev_yaw = None
         self._dyn_close_streak = 0
+        self._clear_active_trajectory()
         self.state = (
             MissionState.RELOCALIZE if need_relocalization else MissionState.PLAN_WAYPOINT
         )
@@ -179,6 +291,7 @@ class MissionController:
         self._active_wp = None
         self._active_path = []
         self._active_path_3d = []
+        self._clear_active_trajectory()
         if self.config.enable_return_to_home:
             self._returning_home = True
             self._progress_anchor = None
@@ -194,6 +307,7 @@ class MissionController:
         self._target_yaw = _wrap_angle(float(recovered_yaw))
         self._active_path = []
         self._active_path_3d = []
+        self._clear_active_trajectory()
         self.state = MissionState.PLAN_WAYPOINT
 
     def notify_targets_found(self) -> None:
@@ -206,6 +320,7 @@ class MissionController:
         self._active_wp = None
         self._active_path = []
         self._active_path_3d = []
+        self._clear_active_trajectory()
         if self.config.enable_return_to_home:
             self._returning_home = True
             self._progress_anchor = None
@@ -486,6 +601,7 @@ class MissionController:
                 if self._returning_home:
                     self._active_path = []
                     self._active_path_3d = []
+                    self._clear_active_trajectory()
                     self._progress_anchor = None
                     self._progress_time = self._time_sec
                     self.state = MissionState.RETURN_HOME
@@ -493,6 +609,7 @@ class MissionController:
                     # Replan to the interrupted waypoint: an empty path means "arrived".
                     self._active_path = []
                     self._active_path_3d = []
+                    self._clear_active_trajectory()
                     # Give up (without marking it visited) if it stays blocked.
                     self._avoid_retries += 1
                     if self._active_wp is not None:
@@ -512,8 +629,7 @@ class MissionController:
                     p3 = self._plan_3d(pos_xyz, wp.xyz, voxel_grid)
                     if p3:
                         self._active_wp = wp
-                        self._active_path_3d = p3
-                        self._active_path = [(p[0], p[1]) for p in p3]
+                        self._set_path_3d(pos_xyz, p3, voxel_grid)
                         self._progress_anchor = np.array(pos_xyz, dtype=np.float64)
                         self._progress_time = self._time_sec
                         self.state = MissionState.NAVIGATE_WAYPOINT
@@ -523,8 +639,7 @@ class MissionController:
                     p2 = self._plan_25d(pos_xy, (wp.xyz[0], wp.xyz[1]), grid)
                     if p2:
                         self._active_wp = wp
-                        self._active_path = p2
-                        self._active_path_3d = []
+                        self._set_path_25d(pos_xy, p2, grid, cur_z=float(pos[2]))
                         self._progress_anchor = np.array(pos_xy, dtype=np.float64)
                         self._progress_time = self._time_sec
                         self.state = MissionState.NAVIGATE_WAYPOINT
@@ -583,6 +698,7 @@ class MissionController:
             if home_dist <= cfg.home_arrive_tol_m:
                 self._active_path = []
                 self._active_path_3d = []
+                self._clear_active_trajectory()
                 self._dock_settle_sec = 0.0
                 self._dock_elapsed_sec = 0.0
                 self.state = MissionState.DOCKING
@@ -591,14 +707,9 @@ class MissionController:
                 if use_3d and voxel_grid is not None and not self._active_path_3d:
                     p3 = self._plan_3d(pos_xyz, (hx, hy, hz), voxel_grid)
                     if p3:
-                        self._active_path_3d = p3
-                        self._active_path = [(p[0], p[1]) for p in p3]
-                    elif home_dist <= 0.85:
-                        self._active_path_3d = [(hx, hy, hz)]
-                        self._active_path = [(hx, hy)]
+                        self._set_path_3d(pos_xyz, p3, voxel_grid)
                     else:
-                        self._active_path_3d = [(hx, hy, hz)]
-                        self._active_path = [(hx, hy)]
+                        self._set_path_3d(pos_xyz, [(hx, hy, hz)], voxel_grid)
                 elif not use_3d and not self._active_path:
                     p2 = self._plan_25d(pos_xy, (hx, hy), grid)
                     if not p2:
@@ -616,9 +727,9 @@ class MissionController:
                             if p2:
                                 break
                     if p2:
-                        self._active_path = p2
+                        self._set_path_25d(pos_xy, p2, grid, cur_z=float(pos[2]))
                     elif home_dist <= 0.85:
-                        self._active_path = [(hx, hy)]
+                        self._set_path_25d(pos_xy, [(hx, hy)], grid, cur_z=float(pos[2]))
                     else:
                         self.state = MissionState.FAILED
                 if self.state == MissionState.RETURN_HOME:
@@ -687,6 +798,8 @@ class MissionController:
             active_path_3d=tuple(self._active_path_3d),
             min_depth_ahead_m=ahead_m,
             capture_photo_tag=capture_tag,
+            lookahead_point=self._last_lookahead,
+            cross_track_error_m=self._last_cte,
         )
 
     def _follow_path(
@@ -714,6 +827,7 @@ class MissionController:
             if is_home:
                 self._active_path = []
                 self._active_path_3d = []
+                self._clear_active_trajectory()
                 self._progress_anchor = None
                 self._progress_time = self._time_sec
                 return self._velocity_action(0.0, 0.0, float(pos[2]), is_3d=use_3d)
@@ -722,8 +836,84 @@ class MissionController:
                 self._avoid_retries = 0
                 self._active_path = []
                 self._active_path_3d = []
+                self._clear_active_trajectory()
                 self.state = MissionState.PLAN_WAYPOINT
                 return self._velocity_action(0.0, 0.0, float(pos[2]), is_3d=use_3d)
+
+        if cfg.enable_smooth_pursuit and self._active_trajectory is not None:
+            if use_3d and voxel_grid is not None:
+                pcmd = self._pursuit.compute_command(
+                    pos_xyz=pos_xyz,
+                    drone_yaw=drone_yaw,
+                    trajectory=self._active_trajectory,
+                    cruise_speed_scale=cfg.cruise_speed_scale,
+                    dt=dt,
+                    is_3d=True,
+                    min_flight_z_m=cfg.min_flight_z_m,
+                    max_flight_z_m=cfg.max_flight_z_m,
+                    climb_gate_m=cfg.climb_gate_m,
+                )
+                self._last_lookahead = pcmd.lookahead_point
+                self._last_cte = pcmd.cross_track_error_m
+                self._target_z = pcmd.target_z
+            else:
+                desired_z = self._compute_desired_z_25d(pos_xy, drone_yaw, grid)
+                if grid.config.enable_25d:
+                    _, s_cur, _ = self._active_trajectory.project_point(
+                        (pos_xy[0], pos_xy[1], float(pos[2])),
+                        min_index=self._pursuit._closest_idx,
+                    )
+                    for ds in (0.25, 0.50):
+                        look_pt, _, _ = self._active_trajectory.sample_at_arc_length(s_cur + ds)
+                        z_la = grid.required_altitude_at(
+                            float(look_pt[0]),
+                            float(look_pt[1]),
+                            cruise_z_m=cfg.cruise_z_m,
+                            clearance_margin_m=cfg.vertical_clearance_m,
+                            dilation_radius_m=cfg.altitude_dilation_m,
+                        )
+                        desired_z = max(desired_z, z_la)
+                    desired_z = float(min(cfg.max_flight_z_m, desired_z))
+                self._update_target_z(desired_z, dt)
+                pcmd = self._pursuit.compute_command(
+                    pos_xyz=(pos_xy[0], pos_xy[1], float(pos[2])),
+                    drone_yaw=drone_yaw,
+                    trajectory=self._active_trajectory,
+                    cruise_speed_scale=cfg.cruise_speed_scale,
+                    dt=dt,
+                    is_3d=False,
+                    min_flight_z_m=cfg.min_flight_z_m,
+                    max_flight_z_m=cfg.max_flight_z_m,
+                    climb_gate_m=cfg.climb_gate_m,
+                    desired_z_override=self._target_z,
+                )
+                self._last_lookahead = pcmd.lookahead_point
+                self._last_cte = pcmd.cross_track_error_m
+
+            if pcmd.arrived:
+                self._active_path = []
+                self._active_path_3d = []
+                self._clear_active_trajectory()
+                if is_home:
+                    home_d = math.hypot(
+                        self._home_xyz[0] - pos_xy[0],
+                        self._home_xyz[1] - pos_xy[1],
+                    )
+                    if home_d <= max(cfg.home_arrive_tol_m, 0.65):
+                        self._dock_settle_sec = 0.0
+                        self._dock_elapsed_sec = 0.0
+                        self.state = MissionState.DOCKING
+                else:
+                    if self._active_wp is not None:
+                        self.waypoints_visited.append(self._active_wp.name)
+                    self._avoid_retries = 0
+                    self._inspect_accum = 0.0
+                    self._inspect_photos_taken = 0
+                    self.state = MissionState.INSPECT_WAYPOINT
+                return self._velocity_action(0.0, 0.0, float(pos[2]), is_3d=use_3d)
+
+            self._target_yaw = _step_yaw(self._target_yaw, pcmd.desired_yaw, max_yaw_step)
+            return self._velocity_action(pcmd.vx, pcmd.vy, float(pos[2]), is_3d=use_3d)
 
         if use_3d and voxel_grid is not None:
             while self._active_path_3d:
