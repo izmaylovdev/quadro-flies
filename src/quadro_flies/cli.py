@@ -335,6 +335,12 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Spawn moving obstacles with reactive avoidance and ghost-wall clearing.",
     )
+    explore_parser.add_argument(
+        "--trajectory-mode",
+        choices=("min-snap", "cubic", "discrete"),
+        default="min-snap",
+        help="Path tracking mode: min-snap spline, cubic spline, or discrete (default: min-snap).",
+    )
 
     mission_parser = subparsers.add_parser(
         "mission",
@@ -465,6 +471,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--dynamic-obstacles",
         action="store_true",
         help="Spawn moving obstacles with reactive avoidance and ghost-wall clearing.",
+    )
+    mission_parser.add_argument(
+        "--trajectory-mode",
+        choices=("min-snap", "cubic", "discrete"),
+        default="min-snap",
+        help="Path tracking mode: min-snap spline, cubic spline, or discrete (default: min-snap).",
     )
 
     colmap_parser = subparsers.add_parser(
@@ -729,6 +741,7 @@ def _cmd_explore(args: argparse.Namespace) -> int:
         enable_ekf=args.enable_ekf,
         battery_hover_sec=args.battery_sec,
         dynamic_obstacles=args.dynamic_obstacles,
+        trajectory_mode=args.trajectory_mode,
     )
     home_err_str = f"{result.home_error_m:.3f}m" if result.home_error_m is not None else "n/a"
     ekf_tag = "+EKF" if result.ekf_enabled else ""
@@ -749,6 +762,15 @@ def _cmd_explore(args: argparse.Namespace) -> int:
     )
     if result.ekf_enabled:
         print(f"  EKF gyro bias estimate: {result.ekf_final_gyro_bias_deg_s:+.2f} deg/s")
+    if result.trajectory_metrics is not None:
+        tm = result.trajectory_metrics
+        print(
+            f"  Smoothness: speed={tm.mean_speed_m_s:.2f}m/s, "
+            f"rms_accel={tm.rms_accel_m_s2:.2f}m/s^2, "
+            f"rms_jerk={tm.rms_jerk_m_s3:.2f}m/s^3, "
+            f"stop_frac={tm.stop_fraction * 100:.1f}%, "
+            f"CTE RMSE={tm.cte_rmse_m:.3f}m (max={tm.cte_max_m:.3f}m)"
+        )
     if result.drift_metrics is not None:
         dm = result.drift_metrics
         print(
@@ -814,6 +836,7 @@ def _cmd_mission(args: argparse.Namespace) -> int:
         enable_ekf=args.enable_ekf,
         battery_hover_sec=args.battery_sec,
         dynamic_obstacles=args.dynamic_obstacles,
+        trajectory_mode=args.trajectory_mode,
     )
     reloc_str = "n/a"
     if res.kidnapped:
@@ -846,6 +869,15 @@ def _cmd_mission(args: argparse.Namespace) -> int:
         print(
             f"  Drift vs GT: ATE RMSE={res.drift_metrics.ate_rmse_m:.4f}m, "
             f"Yaw RMSE={res.drift_metrics.yaw_rmse_deg:.2f}deg"
+        )
+    if res.trajectory_metrics is not None:
+        tm = res.trajectory_metrics
+        print(
+            f"  Smoothness: speed={tm.mean_speed_m_s:.2f}m/s, "
+            f"rms_accel={tm.rms_accel_m_s2:.2f}m/s^2, "
+            f"rms_jerk={tm.rms_jerk_m_s3:.2f}m/s^3, "
+            f"stop_frac={tm.stop_fraction * 100:.1f}%, "
+            f"CTE RMSE={tm.cte_rmse_m:.3f}m (max={tm.cte_max_m:.3f}m)"
         )
     if res.mission_map_png_path is not None:
         print(f"Saved mission map PNG: {res.mission_map_png_path}")

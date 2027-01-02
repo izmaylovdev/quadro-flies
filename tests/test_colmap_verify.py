@@ -164,6 +164,8 @@ def test_unique_wall_and_obstacle_textures_are_distinct() -> None:
 def test_pycolmap_end_to_end_triangulate_and_sfm(tmp_path: Path) -> None:
     pytest.importorskip("pycolmap")
     dataset_dir = tmp_path / "colmap_m3"
+    # Pin Milestone 3's discrete path for deterministic multi-view parallax
+    # across the initial 360 deg scan frames.
     exp = run_explore_demo(
         gui=False,
         layout="default",
@@ -173,6 +175,7 @@ def test_pycolmap_end_to_end_triangulate_and_sfm(tmp_path: Path) -> None:
         export_colmap_dir=dataset_dir,
         pose_source="gt",
         enable_rth=False,
+        trajectory_mode="discrete",
     )
     assert exp.collisions == 0
     assert exp.keyframes_exported >= 20

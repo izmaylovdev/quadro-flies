@@ -866,6 +866,7 @@ class VoxelGrid:
         loop_closure_segments: Sequence[tuple[tuple[float, float], tuple[float, float]]] = (),
         home_pos: tuple[float, float] | None = None,
         dynamic_obstacles: Sequence[tuple[float, float]] = (),
+        lookahead_point: tuple[float, float] | None = None,
     ) -> np.ndarray:
         """Render top-down altitude-band voxel map + bottom XZ side cross-section."""
         cls = self.classification()
@@ -963,6 +964,13 @@ class VoxelGrid:
             )
             cv2.polylines(top, [pts_p], False, (35, 185, 75), 2, cv2.LINE_AA)
             cv2.circle(top, tuple(pts_p[-1].tolist()), 4, (35, 185, 75), -1, cv2.LINE_AA)
+
+        if lookahead_point is not None:
+            lp = self._world_to_canvas_xy(
+                lookahead_point[0], lookahead_point[1], canvas_w, top_h
+            )
+            cv2.circle(top, lp, 5, (20, 235, 190), 2, cv2.LINE_AA)
+            cv2.circle(top, lp, 2, (20, 235, 190), -1, cv2.LINE_AA)
 
         for fc in frontiers_3d[:30]:
             fp = self._world_to_canvas_xy(

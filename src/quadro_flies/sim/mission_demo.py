@@ -21,6 +21,7 @@ from quadro_flies.control.mission_controller import (
     MissionState,
     MissionType,
 )
+from quadro_flies.control.trajectory import TrajectoryMetrics, compute_trajectory_metrics
 from quadro_flies.envs.room_aviary import ArucoMarkerSpec, RoomAviary, RoomConfig
 from quadro_flies.mapping.ekf import DroneStateEKF, EKFConfig
 from quadro_flies.mapping.map_bundle import NamedWaypoint, SlamMapBundle
@@ -118,6 +119,7 @@ class MissionResult:
     battery_remaining_pct: float = 100.0
     low_battery_rth_triggered: bool = False
     ekf_enabled: bool = False
+    trajectory_metrics: TrajectoryMetrics | None = None
 
 
 def _draw_map_overlays(
@@ -394,11 +396,18 @@ def run_mission_demo(
     enable_ekf: bool | None = None,
     battery_hover_sec: float = 240.0,
     dynamic_obstacles: bool = False,
+    trajectory_mode: str = "min_snap",
 ) -> MissionResult:
     """Load a saved :class:`SlamMapBundle` and execute an autonomous mission."""
     m_type = MissionType(mission_type)
     if pose_source not in ("slam", "gt"):
         raise ValueError(f"Unknown pose_source {pose_source!r}; expected 'slam' or 'gt'.")
+    traj_mode = str(trajectory_mode).replace("-", "_").lower()
+    if traj_mode not in ("min_snap", "cubic", "discrete"):
+        raise ValueError(
+            f"Unknown trajectory_mode {trajectory_mode!r}; "
+            "expected 'min-snap', 'cubic', or 'discrete'."
+        )
 
     noise_cfg = (
         sensor_noise
@@ -500,6 +509,8 @@ def run_mission_demo(
             enable_return_to_home=enable_rth,
             stop_on_find=(m_type == MissionType.SEARCH),
             enable_dynamic_avoidance=dynamic_obstacles,
+            enable_smooth_pursuit=(traj_mode != "discrete"),
+            spline_type=("cubic" if traj_mode == "cubic" else "min_snap"),
         )
     )
 
@@ -521,6 +532,9 @@ def run_mission_demo(
     gt_trail: list[tuple[float, float]] = []
     est_history: list[tuple[float, float, float]] = []
     gt_history: list[tuple[float, float, float]] = []
+    gt_positions_xyz: list[tuple[float, float, float]] = []
+    nav_mask: list[bool] = []
+    cte_samples: list[float] = []
     last_state = MissionState.RELOCALIZE if need_reloc else MissionState.PLAN_WAYPOINT
     last_gt_pos = np.array(eff_start_xyz, dtype=np.float64)
     grid: OccupancyGrid = bundle.grid
@@ -832,6 +846,11 @@ def run_mission_demo(
             planned_path = cmd.active_path
             planned_path_3d = cmd.active_path_3d
             last_state = cmd.state
+            gt_positions_xyz.append((float(gt_pos[0]), float(gt_pos[1]), float(gt_pos[2])))
+            is_nav = cmd.state in (MissionState.NAVIGATE_WAYPOINT, MissionState.RETURN_HOME)
+            nav_mask.append(is_nav)
+            if is_nav and cmd.cross_track_error_m is not None:
+                cte_samples.append(float(cmd.cross_track_error_m))
             if cmd.state == MissionState.COMPLETE:
                 completed = True
 
@@ -928,6 +947,12 @@ def run_mission_demo(
         float(last_gt_pos[1]) - float(bundle.home_xyz[1]),
     )
     found_targets = dict(aruco_detector.tracked_targets)
+    traj_metrics = compute_trajectory_metrics(
+        positions_xyz=gt_positions_xyz,
+        dt=vision_dt,
+        cross_track_errors_m=cte_samples,
+        nav_mask=nav_mask,
+    )
 
     report_json_path: Path | None = None
     mission_map_png_path: Path | None = None
@@ -987,6 +1012,16 @@ def run_mission_demo(
             "returned_home": bool(controller.docked_home),
             "home_error_m": home_error_m,
             "ate_rmse_m": None if drift_metrics is None else drift_metrics.ate_rmse_m,
+            "trajectory_metrics": {
+                "path_length_m": traj_metrics.path_length_m,
+                "mean_speed_m_s": traj_metrics.mean_speed_m_s,
+                "rms_accel_m_s2": traj_metrics.rms_accel_m_s2,
+                "rms_jerk_m_s3": traj_metrics.rms_jerk_m_s3,
+                "heading_change_rad_per_m": traj_metrics.heading_change_rad_per_m,
+                "stop_fraction": traj_metrics.stop_fraction,
+                "cte_rmse_m": traj_metrics.cte_rmse_m,
+                "cte_max_m": traj_metrics.cte_max_m,
+            },
         }
         report_json_path = out_root / "mission_report.json"
         report_json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -1014,4 +1049,5 @@ def run_mission_demo(
         battery_remaining_pct=last_bat_pct,
         low_battery_rth_triggered=low_bat_triggered,
         ekf_enabled=(ekf is not None),
+        trajectory_metrics=traj_metrics,
     )

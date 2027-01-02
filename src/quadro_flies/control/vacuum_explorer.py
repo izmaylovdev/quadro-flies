@@ -8,6 +8,14 @@ from enum import Enum
 
 import numpy as np
 
+from quadro_flies.control.pursuit import LookaheadPursuitController, PursuitConfig
+from quadro_flies.control.trajectory import (
+    SmoothTrajectory,
+    TrajectoryConfig,
+    generate_smooth_trajectory,
+    make_grid_safety_checker,
+    make_voxel_safety_checker,
+)
 from quadro_flies.mapping.occupancy_grid import FrontierCluster, OccupancyGrid
 from quadro_flies.mapping.voxel_grid import FrontierCluster3D, VoxelGrid
 from quadro_flies.sensors.pov_camera import CameraFrame
@@ -62,6 +70,10 @@ class ExplorerConfig:
     climb_gate_m: float = 0.12
     altitude_dilation_m: float = 0.42
     altitude_lookahead_m: float = 0.45
+    enable_smooth_pursuit: bool = True
+    spline_type: str = "min_snap"
+    lookahead_min_m: float = 0.35
+    lookahead_max_m: float = 0.85
 
 
 @dataclass(frozen=True)
@@ -77,6 +89,8 @@ class ExplorerCommand:
     coverage_ratio: float
     active_path_3d: tuple[tuple[float, float, float], ...] = ()
     frontiers_3d: tuple[FrontierCluster3D, ...] = ()
+    lookahead_point: tuple[float, float, float] | None = None
+    cross_track_error_m: float | None = None
 
 
 def _wrap_angle(angle_rad: float) -> float:
@@ -197,6 +211,17 @@ class VacuumExplorer:
         self._prev_ahead_m: float | None = None
         self._prev_yaw: float | None = None
         self._dyn_close_streak: int = 0
+        self._active_trajectory: SmoothTrajectory | None = None
+        self._pursuit = LookaheadPursuitController(
+            PursuitConfig(
+                lookahead_min_m=self.config.lookahead_min_m,
+                lookahead_max_m=self.config.lookahead_max_m,
+                goal_tol_m=self.config.waypoint_tol_m,
+                goal_z_tol_m=self.config.z_waypoint_tol_m,
+            )
+        )
+        self._last_lookahead: tuple[float, float, float] | None = None
+        self._last_cte: float | None = None
 
     def reset(
         self,
@@ -235,6 +260,169 @@ class VacuumExplorer:
         self._prev_ahead_m = None
         self._prev_yaw = None
         self._dyn_close_streak = 0
+        self._clear_active_trajectory()
+
+    def _clear_active_trajectory(self) -> None:
+        self._active_trajectory = None
+        self._pursuit.reset()
+        self._last_lookahead = None
+        self._last_cte = None
+
+    def _set_path_2d(
+        self,
+        pos_xy: tuple[float, float],
+        path: list[tuple[float, float]],
+        grid: OccupancyGrid,
+        cur_z: float,
+    ) -> None:
+        cfg = self.config
+        if not cfg.enable_smooth_pursuit or not path:
+            self._active_path = list(path)
+            self._clear_active_trajectory()
+            return
+        pts = list(path)
+        if math.hypot(pts[0][0] - pos_xy[0], pts[0][1] - pos_xy[1]) > 0.05:
+            pts.insert(0, pos_xy)
+        v_prev = self._pursuit._prev_vxy
+        traj = generate_smooth_trajectory(
+            pts,
+            config=TrajectoryConfig(
+                spline_type=cfg.spline_type,
+                nominal_speed_m_s=max(0.35, float(cfg.cruise_speed_scale) * 0.85),
+                min_flight_z_m=cfg.min_flight_z_m,
+                max_flight_z_m=cfg.max_flight_z_m,
+            ),
+            is_point_safe=make_grid_safety_checker(grid, robot_radius_m=cfg.robot_radius_m),
+            initial_velocity=(float(v_prev[0]), float(v_prev[1]), 0.0),
+            default_z=cur_z,
+            is_3d=False,
+        )
+        self._active_trajectory = traj
+        self._pursuit.reset(initial_vel_xy=(float(v_prev[0]), float(v_prev[1])))
+        self._active_path = list(traj.points_xy())
+        self._last_lookahead = None
+        self._last_cte = None
+
+    def _set_path_3d(
+        self,
+        pos_xyz: tuple[float, float, float],
+        path: list[tuple[float, float, float]],
+        voxel_grid: VoxelGrid,
+    ) -> None:
+        cfg = self.config
+        if not cfg.enable_smooth_pursuit or not path:
+            self._active_path_3d = list(path)
+            self._clear_active_trajectory()
+            return
+        pts = list(path)
+        dx0 = pts[0][0] - pos_xyz[0]
+        dy0 = pts[0][1] - pos_xyz[1]
+        dz0 = pts[0][2] - pos_xyz[2]
+        if math.sqrt(dx0 * dx0 + dy0 * dy0 + dz0 * dz0) > 0.05:
+            pts.insert(0, pos_xyz)
+        v_prev = self._pursuit._prev_vxy
+        traj = generate_smooth_trajectory(
+            pts,
+            config=TrajectoryConfig(
+                spline_type=cfg.spline_type,
+                nominal_speed_m_s=max(0.35, float(cfg.cruise_speed_scale) * 0.85),
+                min_flight_z_m=cfg.min_flight_z_m,
+                max_flight_z_m=cfg.max_flight_z_m,
+            ),
+            is_point_safe=make_voxel_safety_checker(
+                voxel_grid,
+                robot_radius_xy_m=cfg.robot_radius_m,
+                robot_radius_z_m=cfg.robot_radius_z_m,
+            ),
+            initial_velocity=(float(v_prev[0]), float(v_prev[1]), 0.0),
+            default_z=pos_xyz[2],
+            is_3d=True,
+        )
+        self._active_trajectory = traj
+        self._pursuit.reset(initial_vel_xy=(float(v_prev[0]), float(v_prev[1])))
+        self._active_path_3d = list(traj.points_xyz())
+        self._last_lookahead = None
+        self._last_cte = None
+
+    def _follow_2d_pursuit(
+        self,
+        pos: np.ndarray,
+        pos_xy: tuple[float, float],
+        drone_yaw: float,
+        grid: OccupancyGrid,
+        dt: float,
+        max_yaw_step: float,
+    ) -> tuple[np.ndarray, bool]:
+        """Step LookaheadPursuitController on the active 2D/2.5D spline."""
+        cfg = self.config
+        assert self._active_trajectory is not None
+        desired_z = self._compute_desired_z(pos_xy, drone_yaw, grid)
+        if grid.config.enable_25d:
+            idx_cur, s_cur, _ = self._active_trajectory.project_point(
+                (pos_xy[0], pos_xy[1], float(pos[2])),
+                min_index=self._pursuit._closest_idx,
+            )
+            _ = idx_cur
+            for ds in (0.25, 0.50):
+                look_pt, _, _ = self._active_trajectory.sample_at_arc_length(s_cur + ds)
+                z_la = grid.required_altitude_at(
+                    float(look_pt[0]),
+                    float(look_pt[1]),
+                    cruise_z_m=cfg.cruise_z_m,
+                    clearance_margin_m=cfg.vertical_clearance_m,
+                    dilation_radius_m=cfg.altitude_dilation_m,
+                )
+                desired_z = max(desired_z, z_la)
+            desired_z = float(min(cfg.max_flight_z_m, desired_z))
+        self._update_target_z(desired_z, dt)
+        pcmd = self._pursuit.compute_command(
+            pos_xyz=(pos_xy[0], pos_xy[1], float(pos[2])),
+            drone_yaw=drone_yaw,
+            trajectory=self._active_trajectory,
+            cruise_speed_scale=cfg.cruise_speed_scale,
+            dt=dt,
+            is_3d=False,
+            min_flight_z_m=cfg.min_flight_z_m,
+            max_flight_z_m=cfg.max_flight_z_m,
+            climb_gate_m=cfg.climb_gate_m,
+            desired_z_override=self._target_z,
+        )
+        self._last_lookahead = pcmd.lookahead_point
+        self._last_cte = pcmd.cross_track_error_m
+        if pcmd.arrived:
+            return self._velocity_action(0.0, 0.0, float(pos[2])), True
+        self._target_yaw = _step_yaw(self._target_yaw, pcmd.desired_yaw, max_yaw_step)
+        return self._velocity_action(pcmd.vx, pcmd.vy, float(pos[2])), False
+
+    def _follow_3d_pursuit(
+        self,
+        pos: np.ndarray,
+        pos_xyz: tuple[float, float, float],
+        drone_yaw: float,
+        dt: float,
+        max_yaw_step: float,
+    ) -> tuple[np.ndarray, bool]:
+        """Step LookaheadPursuitController on the active 3D spline."""
+        cfg = self.config
+        assert self._active_trajectory is not None
+        pcmd = self._pursuit.compute_command(
+            pos_xyz=pos_xyz,
+            drone_yaw=drone_yaw,
+            trajectory=self._active_trajectory,
+            cruise_speed_scale=cfg.cruise_speed_scale,
+            dt=dt,
+            is_3d=True,
+            min_flight_z_m=cfg.min_flight_z_m,
+            max_flight_z_m=cfg.max_flight_z_m,
+            climb_gate_m=cfg.climb_gate_m,
+        )
+        self._last_lookahead = pcmd.lookahead_point
+        self._last_cte = pcmd.cross_track_error_m
+        self._target_z = pcmd.target_z
+        if pcmd.arrived:
+            return self._velocity_action(0.0, 0.0, float(pos[2]), is_3d=True), True
+        self._target_yaw = _step_yaw(self._target_yaw, pcmd.desired_yaw, max_yaw_step)
+        return self._velocity_action(pcmd.vx, pcmd.vy, float(pos[2]), is_3d=True), False
 
     def command_return_home(self) -> None:
         """Interrupt exploration and navigate back to the home docking pad."""
@@ -255,6 +443,7 @@ class VacuumExplorer:
             else (self._home_xy[0], self._home_xy[1], float(self.config.cruise_z_m))
         )
         self._frontiers_3d = []
+        self._clear_active_trajectory()
         self.state = ExplorerState.RETURN_HOME
 
     def notify_map_updated(self) -> None:
@@ -344,7 +533,7 @@ class VacuumExplorer:
                 path = path[1:]
             if math.hypot(path[-1][0] - hx, path[-1][1] - hy) > 0.08:
                 path = [*path, (hx, hy)]
-            self._active_path = path
+            self._set_path_2d(pos_xy, path, grid, cur_z=float(self.config.cruise_z_m))
             self._active_goal = (hx, hy)
             self._progress_anchor = np.array(pos_xy, dtype=np.float64)
             self._progress_time = self._time_sec
@@ -425,7 +614,7 @@ class VacuumExplorer:
                         path[0][0] - pos_xy[0], path[0][1] - pos_xy[1]
                     ) < cfg.waypoint_tol_m:
                         path = path[1:]
-                    self._active_path = path
+                    self._set_path_2d(pos_xy, path, grid, cur_z=float(self.config.cruise_z_m))
                     self._active_goal = cluster.target_world
                     self._progress_anchor = np.array(pos_xy, dtype=np.float64)
                     self._progress_time = self._time_sec
@@ -507,7 +696,7 @@ class VacuumExplorer:
                         and abs(path[0][2] - pos_xyz[2]) < cfg.z_waypoint_tol_m
                     ):
                         path = path[1:]
-                    self._active_path_3d = path
+                    self._set_path_3d(pos_xyz, path, voxel_grid)
                     self._active_goal_3d = cluster.target_world
                     self._progress_anchor = np.array(pos_xyz, dtype=np.float64)
                     self._progress_time = self._time_sec
@@ -550,7 +739,7 @@ class VacuumExplorer:
                 path = path[1:]
             if math.hypot(path[-1][0] - hx, path[-1][1] - hy) > 0.12:
                 path = [*path, home_goal]
-            self._active_path_3d = path
+            self._set_path_3d(pos_xyz, path, voxel_grid)
             self._active_goal_3d = home_goal
             self._progress_anchor = np.array(pos_xyz, dtype=np.float64)
             self._progress_time = self._time_sec
@@ -655,9 +844,13 @@ class VacuumExplorer:
         # Disabled during DOCKING so floor proximity does not trigger false avoidance.
         # While spinning in place to align with a waypoint, only trigger on emergency proximity.
         target_xy: tuple[float, float] | None = (
-            self._active_path[0]
-            if self._active_path
-            else (self._home_xy if self.state == ExplorerState.RETURN_HOME else None)
+            (self._last_lookahead[0], self._last_lookahead[1])
+            if self._last_lookahead is not None
+            else (
+                self._active_path[0]
+                if self._active_path
+                else (self._home_xy if self.state == ExplorerState.RETURN_HOME else None)
+            )
         )
         turning_in_place = False
         if (
@@ -679,6 +872,7 @@ class VacuumExplorer:
             self._recovery_timer = 0.65
             self._recovery_turn_dir = 1.0 if left_m >= right_m else -1.0
             self._active_path = []
+            self._clear_active_trajectory()
 
         if self.state == ExplorerState.INITIAL_SCAN:
             self._target_yaw = _wrap_angle(self._target_yaw + max_yaw_step)
@@ -749,9 +943,10 @@ class VacuumExplorer:
                             repath[0][0] - pos_xy[0], repath[0][1] - pos_xy[1]
                         ) < cfg.waypoint_tol_m:
                             repath = repath[1:]
-                        self._active_path = repath
+                        self._set_path_2d(pos_xy, repath, grid, cur_z=float(pos[2]))
                     else:
                         self._active_path = []
+                        self._clear_active_trajectory()
                         self.state = ExplorerState.PLAN_FRONTIER
 
             # Periodic stuck detection.
@@ -768,6 +963,7 @@ class VacuumExplorer:
                 elif (self._time_sec - self._progress_time) >= cfg.stuck_timeout_sec:
                     self._blacklist_goal(self._active_goal)
                     self._active_path = []
+                    self._clear_active_trajectory()
                     self.state = ExplorerState.PLAN_FRONTIER
 
             # Periodic frontier refresh while traveling.
@@ -792,42 +988,62 @@ class VacuumExplorer:
                     )
                     self._last_plan_time = self._time_sec
 
-            # Advance along active waypoints.
-            while self._active_path:
-                wx, wy = self._active_path[0]
-                if math.hypot(wx - pos_xy[0], wy - pos_xy[1]) <= cfg.waypoint_tol_m:
-                    self._active_path.pop(0)
-                else:
-                    break
-
-            if self.state == ExplorerState.NAVIGATE and not self._active_path:
-                self._rescan_origin_yaw = drone_yaw
-                self._rescan_phase = 0
-                self.state = ExplorerState.RESCAN
-                action = self._velocity_action(0.0, 0.0, float(pos[2]))
-            elif self.state == ExplorerState.NAVIGATE:
-                wx, wy = self._active_path[0]
-                dx = wx - pos_xy[0]
-                dy = wy - pos_xy[1]
-                dist = math.hypot(dx, dy)
-                desired_yaw = math.atan2(dy, dx)
-                self._target_yaw = _step_yaw(self._target_yaw, desired_yaw, max_yaw_step)
-                desired_z = self._compute_desired_z(pos_xy, desired_yaw, grid)
-                self._update_target_z(desired_z, dt)
-                yaw_err = abs(_wrap_angle(desired_yaw - drone_yaw))
-                if (desired_z - float(pos[2])) > cfg.climb_gate_m:
-                    speed = 0.0
-                elif yaw_err > 0.60:
-                    speed = 0.0
-                else:
-                    speed = cfg.cruise_speed_scale * max(0.0, math.cos(yaw_err))
-                    if dist < 0.45:
-                        speed *= max(0.35, dist / 0.45)
-                vx = speed * (dx / dist) if dist > 1e-6 else 0.0
-                vy = speed * (dy / dist) if dist > 1e-6 else 0.0
-                action = self._velocity_action(vx, vy, float(pos[2]))
+            # Advance along active trajectory or discrete waypoints.
+            if (
+                self.state == ExplorerState.NAVIGATE
+                and cfg.enable_smooth_pursuit
+                and self._active_trajectory is not None
+            ):
+                action, arrived = self._follow_2d_pursuit(
+                    pos=pos,
+                    pos_xy=pos_xy,
+                    drone_yaw=drone_yaw,
+                    grid=grid,
+                    dt=dt,
+                    max_yaw_step=max_yaw_step,
+                )
+                if arrived:
+                    self._active_path = []
+                    self._clear_active_trajectory()
+                    self._rescan_origin_yaw = drone_yaw
+                    self._rescan_phase = 0
+                    self.state = ExplorerState.RESCAN
             else:
-                action = self._velocity_action(0.0, 0.0, float(pos[2]))
+                while self._active_path:
+                    wx, wy = self._active_path[0]
+                    if math.hypot(wx - pos_xy[0], wy - pos_xy[1]) <= cfg.waypoint_tol_m:
+                        self._active_path.pop(0)
+                    else:
+                        break
+
+                if self.state == ExplorerState.NAVIGATE and not self._active_path:
+                    self._rescan_origin_yaw = drone_yaw
+                    self._rescan_phase = 0
+                    self.state = ExplorerState.RESCAN
+                    action = self._velocity_action(0.0, 0.0, float(pos[2]))
+                elif self.state == ExplorerState.NAVIGATE:
+                    wx, wy = self._active_path[0]
+                    dx = wx - pos_xy[0]
+                    dy = wy - pos_xy[1]
+                    dist = math.hypot(dx, dy)
+                    desired_yaw = math.atan2(dy, dx)
+                    self._target_yaw = _step_yaw(self._target_yaw, desired_yaw, max_yaw_step)
+                    desired_z = self._compute_desired_z(pos_xy, desired_yaw, grid)
+                    self._update_target_z(desired_z, dt)
+                    yaw_err = abs(_wrap_angle(desired_yaw - drone_yaw))
+                    if (desired_z - float(pos[2])) > cfg.climb_gate_m:
+                        speed = 0.0
+                    elif yaw_err > 0.60:
+                        speed = 0.0
+                    else:
+                        speed = cfg.cruise_speed_scale * max(0.0, math.cos(yaw_err))
+                        if dist < 0.45:
+                            speed *= max(0.35, dist / 0.45)
+                    vx = speed * (dx / dist) if dist > 1e-6 else 0.0
+                    vy = speed * (dy / dist) if dist > 1e-6 else 0.0
+                    action = self._velocity_action(vx, vy, float(pos[2]))
+                else:
+                    action = self._velocity_action(0.0, 0.0, float(pos[2]))
 
         elif self.state == ExplorerState.RESCAN:
             sweep = cfg.rescan_sweep_rad
@@ -849,6 +1065,7 @@ class VacuumExplorer:
             home_dist = math.hypot(hx - pos_xy[0], hy - pos_xy[1])
             if home_dist <= cfg.home_arrive_tol_m:
                 self._active_path = []
+                self._clear_active_trajectory()
                 self._dock_settle_sec = 0.0
                 self._dock_elapsed_sec = 0.0
                 self.state = ExplorerState.DOCKING
@@ -876,43 +1093,70 @@ class VacuumExplorer:
                     found_home = self._plan_path_to_home(pos_xy, grid)
                     if not found_home:
                         if home_dist <= 0.80:
-                            self._active_path = [(hx, hy)]
+                            self._set_path_2d(
+                                pos_xy,
+                                [(hx, hy)],
+                                grid,
+                                cur_z=float(pos[2]),
+                            )
                         else:
                             self._active_path = []
+                            self._clear_active_trajectory()
                             self._dock_settle_sec = 0.0
                             self._dock_elapsed_sec = 0.0
                             self.state = ExplorerState.DOCKING
 
-                while self._active_path:
-                    wx, wy = self._active_path[0]
-                    if math.hypot(wx - pos_xy[0], wy - pos_xy[1]) <= cfg.waypoint_tol_m:
-                        self._active_path.pop(0)
-                    else:
-                        break
-
-                if self.state == ExplorerState.RETURN_HOME and self._active_path:
-                    wx, wy = self._active_path[0]
-                    dx = wx - pos_xy[0]
-                    dy = wy - pos_xy[1]
-                    dist = math.hypot(dx, dy)
-                    desired_yaw = math.atan2(dy, dx)
-                    self._target_yaw = _step_yaw(self._target_yaw, desired_yaw, max_yaw_step)
-                    desired_z = self._compute_desired_z(pos_xy, desired_yaw, grid)
-                    self._update_target_z(desired_z, dt)
-                    yaw_err = abs(_wrap_angle(desired_yaw - drone_yaw))
-                    if (desired_z - float(pos[2])) > cfg.climb_gate_m:
-                        speed = 0.0
-                    elif yaw_err > 0.60:
-                        speed = 0.0
-                    else:
-                        speed = cfg.cruise_speed_scale * max(0.0, math.cos(yaw_err))
-                        if dist < 0.45:
-                            speed *= max(0.35, dist / 0.45)
-                    vx = speed * (dx / dist) if dist > 1e-6 else 0.0
-                    vy = speed * (dy / dist) if dist > 1e-6 else 0.0
-                    action = self._velocity_action(vx, vy, float(pos[2]))
+                if (
+                    self.state == ExplorerState.RETURN_HOME
+                    and cfg.enable_smooth_pursuit
+                    and self._active_trajectory is not None
+                ):
+                    action, arrived = self._follow_2d_pursuit(
+                        pos=pos,
+                        pos_xy=pos_xy,
+                        drone_yaw=drone_yaw,
+                        grid=grid,
+                        dt=dt,
+                        max_yaw_step=max_yaw_step,
+                    )
+                    if arrived:
+                        self._active_path = []
+                        self._clear_active_trajectory()
+                        if home_dist <= max(cfg.home_arrive_tol_m, 0.55):
+                            self._dock_settle_sec = 0.0
+                            self._dock_elapsed_sec = 0.0
+                            self.state = ExplorerState.DOCKING
                 else:
-                    action = self._velocity_action(0.0, 0.0, float(pos[2]))
+                    while self._active_path:
+                        wx, wy = self._active_path[0]
+                        if math.hypot(wx - pos_xy[0], wy - pos_xy[1]) <= cfg.waypoint_tol_m:
+                            self._active_path.pop(0)
+                        else:
+                            break
+
+                    if self.state == ExplorerState.RETURN_HOME and self._active_path:
+                        wx, wy = self._active_path[0]
+                        dx = wx - pos_xy[0]
+                        dy = wy - pos_xy[1]
+                        dist = math.hypot(dx, dy)
+                        desired_yaw = math.atan2(dy, dx)
+                        self._target_yaw = _step_yaw(self._target_yaw, desired_yaw, max_yaw_step)
+                        desired_z = self._compute_desired_z(pos_xy, desired_yaw, grid)
+                        self._update_target_z(desired_z, dt)
+                        yaw_err = abs(_wrap_angle(desired_yaw - drone_yaw))
+                        if (desired_z - float(pos[2])) > cfg.climb_gate_m:
+                            speed = 0.0
+                        elif yaw_err > 0.60:
+                            speed = 0.0
+                        else:
+                            speed = cfg.cruise_speed_scale * max(0.0, math.cos(yaw_err))
+                            if dist < 0.45:
+                                speed *= max(0.35, dist / 0.45)
+                        vx = speed * (dx / dist) if dist > 1e-6 else 0.0
+                        vy = speed * (dy / dist) if dist > 1e-6 else 0.0
+                        action = self._velocity_action(vx, vy, float(pos[2]))
+                    else:
+                        action = self._velocity_action(0.0, 0.0, float(pos[2]))
 
         elif self.state == ExplorerState.DOCKING:
             self._dock_elapsed_sec += dt
@@ -961,6 +1205,8 @@ class VacuumExplorer:
             frontiers=tuple(self._frontiers),
             min_depth_ahead_m=ahead_m,
             coverage_ratio=coverage,
+            lookahead_point=self._last_lookahead,
+            cross_track_error_m=self._last_cte,
         )
 
     def _step_3d(
@@ -994,9 +1240,13 @@ class VacuumExplorer:
         max_yaw_step = cfg.yaw_rate_rad_s * dt
 
         target_xy_3d: tuple[float, float] | None = (
-            (self._active_path_3d[0][0], self._active_path_3d[0][1])
-            if self._active_path_3d
-            else (self._home_xy if self.state == ExplorerState.RETURN_HOME else None)
+            (self._last_lookahead[0], self._last_lookahead[1])
+            if self._last_lookahead is not None
+            else (
+                (self._active_path_3d[0][0], self._active_path_3d[0][1])
+                if self._active_path_3d
+                else (self._home_xy if self.state == ExplorerState.RETURN_HOME else None)
+            )
         )
         turning_in_place = False
         if (
@@ -1018,6 +1268,7 @@ class VacuumExplorer:
             self._recovery_timer = 0.65
             self._recovery_turn_dir = 1.0 if left_m >= right_m else -1.0
             self._active_path_3d = []
+            self._clear_active_trajectory()
 
         if self.state == ExplorerState.INITIAL_SCAN:
             self._target_yaw = _wrap_angle(self._target_yaw + max_yaw_step)
@@ -1092,9 +1343,10 @@ class VacuumExplorer:
                             and abs(repath[0][2] - pos_xyz[2]) < cfg.z_waypoint_tol_m
                         ):
                             repath = repath[1:]
-                        self._active_path_3d = repath
+                        self._set_path_3d(pos_xyz, repath, voxel_grid)
                     else:
                         self._active_path_3d = []
+                        self._clear_active_trajectory()
                         self.state = ExplorerState.PLAN_FRONTIER
 
             if self.state == ExplorerState.NAVIGATE:
@@ -1107,6 +1359,7 @@ class VacuumExplorer:
                 elif (self._time_sec - self._progress_time) >= cfg.stuck_timeout_sec:
                     self._blacklist_goal_3d(self._active_goal_3d)
                     self._active_path_3d = []
+                    self._clear_active_trajectory()
                     self.state = ExplorerState.PLAN_FRONTIER
 
             if (
@@ -1131,48 +1384,67 @@ class VacuumExplorer:
                     )
                     self._last_plan_time = self._time_sec
 
-            while self._active_path_3d:
-                wx, wy, wz = self._active_path_3d[0]
-                if (
-                    math.hypot(wx - pos_xyz[0], wy - pos_xyz[1]) <= cfg.waypoint_tol_m
-                    and abs(wz - pos_xyz[2]) <= cfg.z_waypoint_tol_m
-                ):
-                    self._active_path_3d.pop(0)
-                else:
-                    break
-
-            if self.state == ExplorerState.NAVIGATE and not self._active_path_3d:
-                self._rescan_origin_yaw = drone_yaw
-                self._rescan_phase = 0
-                self.state = ExplorerState.RESCAN
-                action = self._velocity_action(0.0, 0.0, float(pos[2]), is_3d=True)
-            elif self.state == ExplorerState.NAVIGATE:
-                wx, wy, wz = self._active_path_3d[0]
-                dx = wx - pos_xyz[0]
-                dy = wy - pos_xyz[1]
-                dist_xy = math.hypot(dx, dy)
-                desired_z = float(np.clip(wz, cfg.min_flight_z_m, cfg.max_flight_z_m))
-                self._target_z = desired_z
-                if dist_xy > 0.08:
-                    desired_yaw = math.atan2(dy, dx)
-                    self._target_yaw = _step_yaw(self._target_yaw, desired_yaw, max_yaw_step)
-                    yaw_err = abs(_wrap_angle(desired_yaw - drone_yaw))
-                else:
-                    yaw_err = 0.0
-                # Bidirectional altitude-first gate: climb or duck BEFORE entering portal.
-                if abs(desired_z - float(pos[2])) > cfg.climb_gate_m:
-                    speed = 0.0
-                elif yaw_err > 0.60:
-                    speed = 0.0
-                else:
-                    speed = cfg.cruise_speed_scale * max(0.0, math.cos(yaw_err))
-                    if dist_xy < 0.45:
-                        speed *= max(0.35, dist_xy / 0.45)
-                vx = speed * (dx / dist_xy) if dist_xy > 1e-6 else 0.0
-                vy = speed * (dy / dist_xy) if dist_xy > 1e-6 else 0.0
-                action = self._velocity_action(vx, vy, float(pos[2]), is_3d=True)
+            if (
+                self.state == ExplorerState.NAVIGATE
+                and cfg.enable_smooth_pursuit
+                and self._active_trajectory is not None
+            ):
+                action, arrived = self._follow_3d_pursuit(
+                    pos=pos,
+                    pos_xyz=pos_xyz,
+                    drone_yaw=drone_yaw,
+                    dt=dt,
+                    max_yaw_step=max_yaw_step,
+                )
+                if arrived:
+                    self._active_path_3d = []
+                    self._clear_active_trajectory()
+                    self._rescan_origin_yaw = drone_yaw
+                    self._rescan_phase = 0
+                    self.state = ExplorerState.RESCAN
             else:
-                action = self._velocity_action(0.0, 0.0, float(pos[2]), is_3d=True)
+                while self._active_path_3d:
+                    wx, wy, wz = self._active_path_3d[0]
+                    if (
+                        math.hypot(wx - pos_xyz[0], wy - pos_xyz[1]) <= cfg.waypoint_tol_m
+                        and abs(wz - pos_xyz[2]) <= cfg.z_waypoint_tol_m
+                    ):
+                        self._active_path_3d.pop(0)
+                    else:
+                        break
+
+                if self.state == ExplorerState.NAVIGATE and not self._active_path_3d:
+                    self._rescan_origin_yaw = drone_yaw
+                    self._rescan_phase = 0
+                    self.state = ExplorerState.RESCAN
+                    action = self._velocity_action(0.0, 0.0, float(pos[2]), is_3d=True)
+                elif self.state == ExplorerState.NAVIGATE:
+                    wx, wy, wz = self._active_path_3d[0]
+                    dx = wx - pos_xyz[0]
+                    dy = wy - pos_xyz[1]
+                    dist_xy = math.hypot(dx, dy)
+                    desired_z = float(np.clip(wz, cfg.min_flight_z_m, cfg.max_flight_z_m))
+                    self._target_z = desired_z
+                    if dist_xy > 0.08:
+                        desired_yaw = math.atan2(dy, dx)
+                        self._target_yaw = _step_yaw(self._target_yaw, desired_yaw, max_yaw_step)
+                        yaw_err = abs(_wrap_angle(desired_yaw - drone_yaw))
+                    else:
+                        yaw_err = 0.0
+                    # Bidirectional altitude-first gate: climb or duck BEFORE entering portal.
+                    if abs(desired_z - float(pos[2])) > cfg.climb_gate_m:
+                        speed = 0.0
+                    elif yaw_err > 0.60:
+                        speed = 0.0
+                    else:
+                        speed = cfg.cruise_speed_scale * max(0.0, math.cos(yaw_err))
+                        if dist_xy < 0.45:
+                            speed *= max(0.35, dist_xy / 0.45)
+                    vx = speed * (dx / dist_xy) if dist_xy > 1e-6 else 0.0
+                    vy = speed * (dy / dist_xy) if dist_xy > 1e-6 else 0.0
+                    action = self._velocity_action(vx, vy, float(pos[2]), is_3d=True)
+                else:
+                    action = self._velocity_action(0.0, 0.0, float(pos[2]), is_3d=True)
 
         elif self.state == ExplorerState.RESCAN:
             # Hold current altitude during rescan (do not snap up into an archway lintel).
@@ -1195,6 +1467,7 @@ class VacuumExplorer:
             home_dist = math.hypot(hx - pos_xy[0], hy - pos_xy[1])
             if home_dist <= cfg.home_arrive_tol_m:
                 self._active_path_3d = []
+                self._clear_active_trajectory()
                 self._dock_settle_sec = 0.0
                 self._dock_elapsed_sec = 0.0
                 self.state = ExplorerState.DOCKING
@@ -1219,49 +1492,76 @@ class VacuumExplorer:
                     found_home = self._plan_path_to_home_3d(pos_xyz, voxel_grid)
                     if not found_home:
                         if home_dist <= 0.80:
-                            self._active_path_3d = [(hx, hy, float(cfg.cruise_z_m))]
+                            self._set_path_3d(
+                                pos_xyz,
+                                [(hx, hy, float(cfg.cruise_z_m))],
+                                voxel_grid,
+                            )
                         else:
                             self._active_path_3d = []
+                            self._clear_active_trajectory()
                             self._dock_settle_sec = 0.0
                             self._dock_elapsed_sec = 0.0
                             self.state = ExplorerState.DOCKING
 
-                while self._active_path_3d:
-                    wx, wy, wz = self._active_path_3d[0]
-                    if (
-                        math.hypot(wx - pos_xyz[0], wy - pos_xyz[1]) <= cfg.waypoint_tol_m
-                        and abs(wz - pos_xyz[2]) <= cfg.z_waypoint_tol_m
-                    ):
-                        self._active_path_3d.pop(0)
-                    else:
-                        break
-
-                if self.state == ExplorerState.RETURN_HOME and self._active_path_3d:
-                    wx, wy, wz = self._active_path_3d[0]
-                    dx = wx - pos_xyz[0]
-                    dy = wy - pos_xyz[1]
-                    dist_xy = math.hypot(dx, dy)
-                    desired_z = float(np.clip(wz, cfg.min_flight_z_m, cfg.max_flight_z_m))
-                    self._target_z = desired_z
-                    if dist_xy > 0.08:
-                        desired_yaw = math.atan2(dy, dx)
-                        self._target_yaw = _step_yaw(self._target_yaw, desired_yaw, max_yaw_step)
-                        yaw_err = abs(_wrap_angle(desired_yaw - drone_yaw))
-                    else:
-                        yaw_err = 0.0
-                    if abs(desired_z - float(pos[2])) > cfg.climb_gate_m:
-                        speed = 0.0
-                    elif yaw_err > 0.60:
-                        speed = 0.0
-                    else:
-                        speed = cfg.cruise_speed_scale * max(0.0, math.cos(yaw_err))
-                        if dist_xy < 0.45:
-                            speed *= max(0.35, dist_xy / 0.45)
-                    vx = speed * (dx / dist_xy) if dist_xy > 1e-6 else 0.0
-                    vy = speed * (dy / dist_xy) if dist_xy > 1e-6 else 0.0
-                    action = self._velocity_action(vx, vy, float(pos[2]), is_3d=True)
+                if (
+                    self.state == ExplorerState.RETURN_HOME
+                    and cfg.enable_smooth_pursuit
+                    and self._active_trajectory is not None
+                ):
+                    action, arrived = self._follow_3d_pursuit(
+                        pos=pos,
+                        pos_xyz=pos_xyz,
+                        drone_yaw=drone_yaw,
+                        dt=dt,
+                        max_yaw_step=max_yaw_step,
+                    )
+                    if arrived:
+                        self._active_path_3d = []
+                        self._clear_active_trajectory()
+                        if home_dist <= max(cfg.home_arrive_tol_m, 0.55):
+                            self._dock_settle_sec = 0.0
+                            self._dock_elapsed_sec = 0.0
+                            self.state = ExplorerState.DOCKING
                 else:
-                    action = self._velocity_action(0.0, 0.0, float(pos[2]), is_3d=True)
+                    while self._active_path_3d:
+                        wx, wy, wz = self._active_path_3d[0]
+                        if (
+                            math.hypot(wx - pos_xyz[0], wy - pos_xyz[1]) <= cfg.waypoint_tol_m
+                            and abs(wz - pos_xyz[2]) <= cfg.z_waypoint_tol_m
+                        ):
+                            self._active_path_3d.pop(0)
+                        else:
+                            break
+
+                    if self.state == ExplorerState.RETURN_HOME and self._active_path_3d:
+                        wx, wy, wz = self._active_path_3d[0]
+                        dx = wx - pos_xyz[0]
+                        dy = wy - pos_xyz[1]
+                        dist_xy = math.hypot(dx, dy)
+                        desired_z = float(np.clip(wz, cfg.min_flight_z_m, cfg.max_flight_z_m))
+                        self._target_z = desired_z
+                        if dist_xy > 0.08:
+                            desired_yaw = math.atan2(dy, dx)
+                            self._target_yaw = _step_yaw(
+                                self._target_yaw, desired_yaw, max_yaw_step
+                            )
+                            yaw_err = abs(_wrap_angle(desired_yaw - drone_yaw))
+                        else:
+                            yaw_err = 0.0
+                        if abs(desired_z - float(pos[2])) > cfg.climb_gate_m:
+                            speed = 0.0
+                        elif yaw_err > 0.60:
+                            speed = 0.0
+                        else:
+                            speed = cfg.cruise_speed_scale * max(0.0, math.cos(yaw_err))
+                            if dist_xy < 0.45:
+                                speed *= max(0.35, dist_xy / 0.45)
+                        vx = speed * (dx / dist_xy) if dist_xy > 1e-6 else 0.0
+                        vy = speed * (dy / dist_xy) if dist_xy > 1e-6 else 0.0
+                        action = self._velocity_action(vx, vy, float(pos[2]), is_3d=True)
+                    else:
+                        action = self._velocity_action(0.0, 0.0, float(pos[2]), is_3d=True)
 
         elif self.state == ExplorerState.DOCKING:
             self._dock_elapsed_sec += dt
@@ -1313,4 +1613,6 @@ class VacuumExplorer:
             coverage_ratio=coverage,
             active_path_3d=tuple(self._active_path_3d),
             frontiers_3d=tuple(self._frontiers_3d),
+            lookahead_point=self._last_lookahead,
+            cross_track_error_m=self._last_cte,
         )

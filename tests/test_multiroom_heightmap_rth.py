@@ -121,12 +121,15 @@ def test_loop_closure_rebuilds_25d_elevation_map() -> None:
 
 
 def test_furniture_preset_25d_flies_over_and_climbs_cleanly() -> None:
+    # Pin Milestone 5's discrete path so it crosses directly over the 0.88 m desk
+    # (smooth pursuit curves cleanly around it while maintaining 0 collisions).
     res_25d = run_explore_demo(
         gui=False,
         layout="furniture",
         duration_sec=40.0,
         enable_25d=True,
         enable_rth=True,
+        trajectory_mode="discrete",
     )
     assert res_25d.collisions == 0
     assert res_25d.coverage_ratio >= 0.85
